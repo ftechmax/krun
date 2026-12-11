@@ -3,124 +3,65 @@ package deploy
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	cfg "github.com/ftechmax/krun/internal/config"
+	"github.com/ftechmax/krun/internal/contracts"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-func TestServiceDirBasic(t *testing.T) {
+func TestServiceDir(t *testing.T) {
 	root := t.TempDir()
-	config := cfg.Config{
-		KrunConfig: cfg.KrunConfig{
-			KrunSourceConfig: cfg.KrunSourceConfig{Path: root},
+	cases := []struct {
+		name     string
+		base     string
+		projects map[string]cfg.Project
+		service  cfg.Service
+		want     string
+	}{
+		{
+			name:    "base directory when the service has no project or path",
+			base:    root,
+			service: cfg.Service{Name: "api"},
+			want:    root,
+		},
+		{
+			name:     "project resolves through the project map",
+			base:     root,
+			projects: map[string]cfg.Project{"myproject": {Path: "apps/myproject"}},
+			service:  cfg.Service{Name: "api", Project: "myproject"},
+			want:     filepath.Join(root, "apps", "myproject"),
+		},
+		{
+			name:    "service path appends to the base",
+			base:    root,
+			service: cfg.Service{Name: "api", Path: "src/api"},
+			want:    filepath.Join(root, "src", "api"),
+		},
+		{
+			name:     "project and service path compose",
+			base:     root,
+			projects: map[string]cfg.Project{"myproject": {Path: "apps/myproject"}},
+			service:  cfg.Service{Name: "api", Project: "myproject", Path: "src/api"},
+			want:     filepath.Join(root, "apps", "myproject", "src", "api"),
 		},
 	}
-	service := cfg.Service{Name: "api"}
 
-	dir, err := serviceDir(service, config)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if dir != root {
-		t.Fatalf("got %q, want %q", dir, root)
-	}
-}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			config := cfg.Config{
+				KrunConfig: cfg.KrunConfig{KrunSourceConfig: cfg.KrunSourceConfig{Path: testCase.base}},
+				Projects:   testCase.projects,
+			}
 
-func TestServiceDirWithProject(t *testing.T) {
-	root := t.TempDir()
-	config := cfg.Config{
-		KrunConfig: cfg.KrunConfig{
-			KrunSourceConfig: cfg.KrunSourceConfig{Path: root},
-		},
-		ProjectPaths: map[string]string{
-			"myproject": "apps/myproject",
-		},
-	}
-	service := cfg.Service{Name: "api", Project: "myproject"}
-
-	dir, err := serviceDir(service, config)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	want := filepath.Join(root, "apps", "myproject")
-	if dir != want {
-		t.Fatalf("got %q, want %q", dir, want)
-	}
-}
-
-func TestServiceDirWithServicePath(t *testing.T) {
-	root := t.TempDir()
-	config := cfg.Config{
-		KrunConfig: cfg.KrunConfig{
-			KrunSourceConfig: cfg.KrunSourceConfig{Path: root},
-		},
-	}
-	service := cfg.Service{Name: "api", Path: "src/api"}
-
-	dir, err := serviceDir(service, config)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	want := filepath.Join(root, "src", "api")
-	if dir != want {
-		t.Fatalf("got %q, want %q", dir, want)
-	}
-}
-
-func TestServiceDirWithProjectAndServicePath(t *testing.T) {
-	root := t.TempDir()
-	config := cfg.Config{
-		KrunConfig: cfg.KrunConfig{
-			KrunSourceConfig: cfg.KrunSourceConfig{Path: root},
-		},
-		ProjectPaths: map[string]string{
-			"myproject": "apps/myproject",
-		},
-	}
-	service := cfg.Service{Name: "api", Project: "myproject", Path: "src/api"}
-
-	dir, err := serviceDir(service, config)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	want := filepath.Join(root, "apps", "myproject", "src", "api")
-	if dir != want {
-		t.Fatalf("got %q, want %q", dir, want)
-	}
-}
-
-func TestServiceDirEmptyBaseDirReturnsError(t *testing.T) {
-	config := cfg.Config{
-		KrunConfig: cfg.KrunConfig{
-			KrunSourceConfig: cfg.KrunSourceConfig{Path: ""},
-		},
-	}
-	service := cfg.Service{Name: "api"}
-
-	_, err := serviceDir(service, config)
-	if err == nil {
-		t.Fatalf("expected error for empty base dir, got nil")
-	}
-}
-
-func TestServiceDirProjectNotInMap(t *testing.T) {
-	root := t.TempDir()
-	config := cfg.Config{
-		KrunConfig: cfg.KrunConfig{
-			KrunSourceConfig: cfg.KrunSourceConfig{Path: root},
-		},
-		ProjectPaths: map[string]string{
-			"other": "apps/other",
-		},
-	}
-	service := cfg.Service{Name: "api", Project: "unknown"}
-
-	dir, err := serviceDir(service, config)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if dir != root {
-		t.Fatalf("got %q, want %q", dir, root)
+			dir := serviceDir(testCase.service, config)
+			if dir != testCase.want {
+				t.Fatalf("got %q, want %q", dir, testCase.want)
+			}
+		})
 	}
 }
 
@@ -158,78 +99,161 @@ func TestRemoveEnvFileNotExisting(t *testing.T) {
 	}
 }
 
-func TestParseEnvVars(t *testing.T) {
-	raw := "KEY1=value1\nKEY2=value2\n\n=invalid\nNOEQUALS\nKEY3=val=ue3\n"
-	vars := parseEnvVars(raw)
-
-	want := []envVar{
-		{Key: "KEY1", Value: "value1"},
-		{Key: "KEY2", Value: "value2"},
-		{Key: "KEY3", Value: "val=ue3"},
-	}
-
-	if len(vars) != len(want) {
-		t.Fatalf("got %d vars, want %d", len(vars), len(want))
-	}
-	for i, v := range vars {
-		if v != want[i] {
-			t.Errorf("vars[%d] = %v, want %v", i, v, want[i])
+func TestSelectContainer(t *testing.T) {
+	container := func(name string, ports ...int32) corev1.Container {
+		c := corev1.Container{Name: name}
+		for _, port := range ports {
+			c.Ports = append(c.Ports, corev1.ContainerPort{ContainerPort: port})
 		}
+		return c
+	}
+	agent := container(contracts.AgentContainerName)
+
+	cases := []struct {
+		name       string
+		containers []corev1.Container
+		service    cfg.Service
+		override   string
+		want       string
+		wantErr    bool
+	}{
+		{
+			name:       "CLI override wins over configured container",
+			containers: []corev1.Container{container("api", 8080), container("other"), agent},
+			service:    cfg.Service{Name: "uma-api", Container: "api", ContainerPort: 8080},
+			override:   " other ",
+			want:       "other",
+		},
+		{
+			name:       "configured container resolves ambiguity",
+			containers: []corev1.Container{container("sidecar"), container("api"), agent},
+			service:    cfg.Service{Name: "uma-api", Container: " api "},
+			want:       "api",
+		},
+		{
+			name:       "blank override uses configured container",
+			containers: []corev1.Container{container("sidecar"), container("api"), agent},
+			service:    cfg.Service{Name: "uma-api", Container: "api"},
+			override:   " ",
+			want:       "api",
+		},
+		{
+			name:       "service name does not resolve ambiguity",
+			containers: []corev1.Container{container("sidecar", 8080), container("uma-api"), agent},
+			service:    cfg.Service{Name: "uma-api", ContainerPort: 8080},
+			wantErr:    true,
+		},
+		{
+			name:       "service port does not resolve ambiguity",
+			containers: []corev1.Container{container("metrics", 9090), container("api", 8080), agent},
+			service:    cfg.Service{Name: "uma-api", ContainerPort: 8080},
+			wantErr:    true,
+		},
+		{
+			name:       "only container besides the agent",
+			containers: []corev1.Container{container("api"), agent},
+			service:    cfg.Service{Name: "uma-api"},
+			want:       "api",
+		},
+		{
+			name:       "single container without agent or configuration",
+			containers: []corev1.Container{container("api")},
+			service:    cfg.Service{Name: "uma-api", Container: " "},
+			want:       "api",
+		},
+		{
+			name:       "ambiguous containers are an error",
+			containers: []corev1.Container{container("a"), container("b"), agent},
+			service:    cfg.Service{Name: "uma-api"},
+			wantErr:    true,
+		},
+		{
+			name:       "agent is never selected automatically",
+			containers: []corev1.Container{agent},
+			wantErr:    true,
+		},
+		{
+			name:    "no containers is an error",
+			wantErr: true,
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "uma-api-abc"},
+				Spec:       corev1.PodSpec{Containers: testCase.containers},
+			}
+			got, err := selectContainer(pod, testCase.service, testCase.override)
+			if testCase.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got %q", got)
+				}
+				for _, hint := range []string{pod.Name, "krun.json", "--container"} {
+					if !strings.Contains(err.Error(), hint) {
+						t.Errorf("error %q is missing %q", err, hint)
+					}
+				}
+				for _, container := range testCase.containers {
+					if container.Name != contracts.AgentContainerName && !strings.Contains(err.Error(), container.Name) {
+						t.Errorf("error %q is missing candidate %q", err, container.Name)
+					}
+				}
+				if strings.Contains(err.Error(), contracts.AgentContainerName) {
+					t.Errorf("error %q includes the agent as a candidate", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != testCase.want {
+				t.Fatalf("got %q, want %q", got, testCase.want)
+			}
+		})
 	}
 }
 
 func TestFilterEnvVars(t *testing.T) {
-	input := []envVar{
-		// Should keep: app config
-		{Key: "rabbitmq__host", Value: "rabbitmq.default.svc"},
-		{Key: "mongodb__connection-string", Value: "mongodb://localhost"},
-		{Key: "ASPNETCORE_HTTP_PORTS", Value: "8080"},
-		// Should filter: system vars
-		{Key: "PATH", Value: "/usr/bin"},
-		{Key: "HOME", Value: "/home/dotnet"},
-		{Key: "HOSTNAME", Value: "pod-abc123"},
-		// Should filter: Kubernetes
-		{Key: "KUBERNETES_PORT", Value: "tcp://10.43.0.1:443"},
-		{Key: "KUBERNETES_SERVICE_HOST", Value: "10.43.0.1"},
-		// Should filter: K8s service discovery
-		{Key: "MYAPP_SERVICE_HOST", Value: "10.43.1.1"},
-		{Key: "MYAPP_SERVICE_PORT", Value: "80"},
-		{Key: "MYAPP_SERVICE_PORT_HTTP", Value: "80"},
-		{Key: "MYAPP_PORT", Value: "tcp://10.43.1.1:80"},
-		{Key: "MYAPP_PORT_80_TCP", Value: "tcp://10.43.1.1:80"},
-		{Key: "MYAPP_PORT_80_TCP_ADDR", Value: "10.43.1.1"},
-		{Key: "MYAPP_PORT_80_TCP_PORT", Value: "80"},
-		{Key: "MYAPP_PORT_80_TCP_PROTO", Value: "tcp"},
-		// Should filter: container runtime
-		{Key: "DOTNET_RUNNING_IN_CONTAINER", Value: "true"},
-		{Key: "DOTNET_VERSION", Value: "10.0.4"},
-		{Key: "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", Value: "true"},
-	}
+	raw := `KEY1=value1
 
-	filtered := filterEnvVars(input)
-
-	want := []envVar{
-		{Key: "rabbitmq__host", Value: "rabbitmq.default.svc"},
-		{Key: "mongodb__connection-string", Value: "mongodb://localhost"},
-		{Key: "ASPNETCORE_HTTP_PORTS", Value: "8080"},
-	}
-
-	if len(filtered) != len(want) {
-		t.Fatalf("got %d vars, want %d: %v", len(filtered), len(want), filtered)
-	}
-	for i, v := range filtered {
-		if v != want[i] {
-			t.Errorf("filtered[%d] = %v, want %v", i, v, want[i])
-		}
+=invalid
+NOEQUALS
+KEY2=val=ue2
+rabbitmq__host=rabbitmq.default.svc
+mongodb__connection-string=mongodb://localhost
+ASPNETCORE_HTTP_PORTS=8080
+PATH=/usr/bin
+HOME=/home/dotnet
+HOSTNAME=pod-abc123
+KUBERNETES_PORT=tcp://10.43.0.1:443
+KUBERNETES_SERVICE_HOST=10.43.0.1
+MYAPP_SERVICE_HOST=10.43.1.1
+MYAPP_SERVICE_PORT=80
+MYAPP_SERVICE_PORT_HTTP=80
+MYAPP_PORT=tcp://10.43.1.1:80
+MYAPP_PORT_80_TCP=tcp://10.43.1.1:80
+MYAPP_PORT_80_TCP_ADDR=10.43.1.1
+MYAPP_PORT_80_TCP_PORT=80
+MYAPP_PORT_80_TCP_PROTO=tcp
+DOTNET_RUNNING_IN_CONTAINER=true
+DOTNET_VERSION=10.0.4
+DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=true
+`
+	want := `KEY1=value1
+KEY2=val=ue2
+rabbitmq__host=rabbitmq.default.svc
+mongodb__connection-string=mongodb://localhost
+ASPNETCORE_HTTP_PORTS=8080
+`
+	if got := filterEnvVars(raw); got != want {
+		t.Fatalf("filtered env = %q, want %q", got, want)
 	}
 }
 
 func TestWriteDotEnv(t *testing.T) {
 	dir := t.TempDir()
-	vars := []envVar{
-		{Key: "KEY1", Value: "value1"},
-		{Key: "KEY2", Value: "value2"},
-	}
+	vars := "KEY1=value1\nKEY2=value2\n"
 
 	if err := writeDotEnv(dir, vars); err != nil {
 		t.Fatalf("writeDotEnv: %v", err)
@@ -243,5 +267,35 @@ func TestWriteDotEnv(t *testing.T) {
 	want := "KEY1=value1\nKEY2=value2\n"
 	if string(data) != want {
 		t.Fatalf("got %q, want %q", string(data), want)
+	}
+	assertOwnerOnlyMode(t, filepath.Join(dir, ".env"))
+}
+
+func TestWriteDotEnvCorrectsExistingPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not expose Unix permission bits")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	if err := os.WriteFile(path, []byte("OLD=value\n"), 0o644); err != nil {
+		t.Fatalf("seed .env: %v", err)
+	}
+	if err := writeDotEnv(dir, "NEW=value\n"); err != nil {
+		t.Fatalf("writeDotEnv: %v", err)
+	}
+	assertOwnerOnlyMode(t, path)
+}
+
+func assertOwnerOnlyMode(t *testing.T, path string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("%s permissions = %o, want 600", path, got)
 	}
 }

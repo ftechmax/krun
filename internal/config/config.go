@@ -3,7 +3,6 @@ package config
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,13 +12,14 @@ import (
 
 type Service struct {
 	Name                string              `json:"name"`
-	Project             string              `json:"project"`   // This will be set based on the directory structure
+	Project             string              `json:"project"`   // Derived from the project directory.
 	Namespace           string              `json:"namespace"` // Kubernetes namespace (default: "default")
 	Path                string              `json:"path"`
 	Dockerfile          string              `json:"dockerfile"`
 	Context             string              `json:"context"`
-	ContainerPort       int                 `json:"container_port"` // Default is "8080"
-	InterceptPort       int                 `json:"intercept_port"` // Default is "5000"
+	Container           string              `json:"container,omitempty"` // Container used for debug environment export.
+	ContainerPort       int                 `json:"container_port"`      // Defaults to 8080.
+	InterceptPort       int                 `json:"intercept_port"`      // Defaults to 5000.
 	ServiceDependencies []ServiceDependency `json:"service_dependencies"`
 }
 
@@ -42,11 +42,21 @@ type KrunConfig struct {
 	RemoteRegistry   string `json:"remote_registry"`
 }
 
+type Project struct {
+	Path        string    `json:"-"`
+	OverlaysDir string    `json:"overlays_dir"`
+	Services    []Service `json:"services"`
+}
+
 type Config struct {
 	KrunConfig
-	KubeConfig   string
-	Registry     string
-	ProjectPaths map[string]string
+	KubeConfig string
+	Overlay    string
+	Registry   string
+	Projects   map[string]Project
+	// Version is the krun build version, used to detect a helper or cluster
+	// runtime built from a different version.
+	Version string
 }
 
 func ParseKrunConfig() (KrunConfig, error) {
@@ -56,23 +66,17 @@ func ParseKrunConfig() (KrunConfig, error) {
 	}
 
 	configPath := filepath.Join(filepath.Dir(exePath), "krun-config.json")
-	file, err := os.Open(configPath)
+	contents, err := os.ReadFile(configPath)
 	if err != nil {
-		return KrunConfig{}, fmt.Errorf("failed to open file: %w", err)
-	}
-	defer file.Close()
-
-	bytes, err := io.ReadAll(file)
-	if err != nil {
-		return KrunConfig{}, fmt.Errorf("failed to read file: %w", err)
+		return KrunConfig{}, fmt.Errorf("read config %s: %w", configPath, err)
 	}
 
 	var config KrunConfig
-	if err := json.Unmarshal(bytes, &config); err != nil {
+	if err := json.Unmarshal(contents, &config); err != nil {
 		return KrunConfig{}, fmt.Errorf("failed to unmarshal JSON: %w", err)
 	}
 
-	config.KrunSourceConfig.Path = expandHomePath(config.KrunSourceConfig.Path)
+	config.Path = expandHomePath(config.Path)
 
 	return config, nil
 }
@@ -104,26 +108,22 @@ func expandHomePath(path string) string {
 	return path
 }
 
-func DiscoverServices(sourceDir string, searchDepth int) ([]Service, map[string]string, error) {
+func DiscoverServices(sourceDir string, searchDepth int) ([]Service, map[string]Project, error) {
 	var services []Service
-	projectPaths := map[string]string{}
-	maxDepth := searchDepth + 1 // Add 1 to include the root directory itself
+	projects := map[string]Project{}
+	maxDepth := searchDepth + 1 // Include the krun.json filename in the depth.
 
-	// Walk the directory to discover services
 	err := filepath.WalkDir(sourceDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 
-		// Calculate depth
 		rel, err := filepath.Rel(sourceDir, path)
 		if err != nil {
 			return err
 		}
 		depth := 0
 		if rel != "." {
-			depth = len(filepath.SplitList(rel))
-			// On Windows, SplitList splits on ';', so use filepath.Separator instead
 			depth = len(strings.Split(rel, string(os.PathSeparator)))
 		}
 
@@ -134,49 +134,53 @@ func DiscoverServices(sourceDir string, searchDepth int) ([]Service, map[string]
 			return nil
 		}
 
-		if d.Name() == "krun.json" && depth <= maxDepth {
-			file, err := os.Open(path)
-			if err != nil {
-				return err
-			}
-			defer file.Close()
-
-			bytes, err := io.ReadAll(file)
-			if err != nil {
-				return err
-			}
-
-			var svc []Service
-			if err := json.Unmarshal(bytes, &svc); err != nil {
-				fmt.Printf("Warning: skipping invalid krun.json at %s: %v\n", path, err)
-				return nil
-			}
-
-			projectDir := filepath.Dir(path)
-			project := filepath.Base(projectDir)
-			projectRelPath, err := filepath.Rel(sourceDir, projectDir)
-			if err != nil {
-				return err
-			}
-			projectRelPath = filepath.ToSlash(projectRelPath)
-			for i := range svc {
-				// Set the project field based on the directory structure
-				svc[i].Project = project
-				projectPaths[project] = projectRelPath
-
-				// Set the container port to a default value if not specified
-				if svc[i].ContainerPort == 0 {
-					svc[i].ContainerPort = 8080 // Default port if not specified
-				}
-
-				// Set the intercept port to a default value if not specified
-				if svc[i].InterceptPort == 0 {
-					svc[i].InterceptPort = 5000 // Default intercept port if not specified
-				}
-			}
-
-			services = append(services, svc...)
+		if d.Name() != "krun.json" || depth > maxDepth {
+			return nil
 		}
+
+		contents, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+
+		var projectConfig Project
+		if err := json.Unmarshal(contents, &projectConfig); err != nil {
+			fmt.Printf("Warning: skipping invalid krun.json at %s: %v\n", path, err)
+			return nil
+		}
+		if projectConfig.OverlaysDir == "" {
+			projectConfig.OverlaysDir = "k8s/overlays/"
+		}
+
+		projectDir := filepath.Dir(path)
+		project := filepath.Base(projectDir)
+		projectRelPath, err := filepath.Rel(sourceDir, projectDir)
+		if err != nil {
+			return err
+		}
+		projectConfig.Path = filepath.ToSlash(projectRelPath)
+		for i := range projectConfig.Services {
+			service := &projectConfig.Services[i]
+			service.Project = project
+			service.Name = strings.TrimSpace(service.Name)
+			service.Namespace = strings.TrimSpace(service.Namespace)
+			if service.Namespace == "" {
+				service.Namespace = "default"
+			}
+			if service.ContainerPort == 0 {
+				service.ContainerPort = 8080
+			}
+			for j := range service.ServiceDependencies {
+				service.ServiceDependencies[j].resolve()
+			}
+			if service.InterceptPort == 0 {
+				service.InterceptPort = 5000
+			}
+		}
+		if len(projectConfig.Services) > 0 {
+			projects[project] = projectConfig
+		}
+		services = append(services, projectConfig.Services...)
 		return nil
 	})
 
@@ -184,5 +188,25 @@ func DiscoverServices(sourceDir string, searchDepth int) ([]Service, map[string]
 		return nil, nil, err
 	}
 
-	return services, projectPaths, nil
+	return services, projects, nil
+}
+
+// resolve fills the Kubernetes target from explicit fields or cluster DNS.
+func (d *ServiceDependency) resolve() {
+	d.Host = strings.TrimSpace(d.Host)
+	d.Service = strings.TrimSpace(d.Service)
+	d.Namespace = strings.TrimSpace(d.Namespace)
+	parts := strings.Split(d.Host, ".")
+	if d.Service == "" {
+		d.Service = parts[0]
+	}
+	if d.Namespace == "" && len(parts) >= 3 && parts[2] == "svc" {
+		d.Namespace = parts[1]
+	}
+	if d.Namespace == "" {
+		d.Namespace = "default"
+	}
+	for i := range d.Aliases {
+		d.Aliases[i] = strings.TrimSpace(d.Aliases[i])
+	}
 }

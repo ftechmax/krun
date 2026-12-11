@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -19,36 +21,18 @@ import (
 	"github.com/ftechmax/krun/internal/utils"
 )
 
-type remoteEntry struct {
-	mtimeNs int64
-	size    int64
-}
-
-type localFile struct {
-	relPath   string
-	localPath string
-	mtimeNs   int64
-	size      int64
+type fileStamp struct {
+	mtime int64 // Whole seconds, matching the remote stat output.
+	size  int64
 }
 
 type syncPlan struct {
-	toUpload []localFile
+	toUpload []string
 	toDelete []string
 }
 
-var excludedDirectories = map[string]struct{}{
-	".github":      {},
-	".vs":          {},
-	".git":         {},
-	".angular":     {},
-	"bin":          {},
-	"obj":          {},
-	"node_modules": {},
-	"k8s":          {},
-	"docs":         {},
-}
-
-func copySource(kubeConfig string, projectName string, projectPath string, skipWeb bool) (bool, error) {
+// requiredFiles are project-relative paths (such as Dockerfiles) synced even when excluded.
+func copySource(client *kube.Client, projectName string, localRoot string, requiredFiles []string) (bool, error) {
 	startTime := time.Now()
 	plusSym := utils.Colorize("+", utils.Green)
 	minusSym := utils.Colorize("-", utils.Red)
@@ -56,17 +40,7 @@ func copySource(kubeConfig string, projectName string, projectPath string, skipW
 
 	fmt.Printf("Copying project %s to remote server\n", projectName)
 
-	projectRelPath := projectName
-	if projectPath != "" {
-		projectRelPath = projectPath
-	}
-	localRoot := filepath.ToSlash(filepath.Join(config.KrunSourceConfig.Path, filepath.FromSlash(projectRelPath)))
 	remoteRoot := path.Join(workspacePath, projectName)
-
-	client, err := kube.NewClient(kubeConfig)
-	if err != nil {
-		return false, fmt.Errorf("create kube client: %w", err)
-	}
 
 	ctx := context.Background()
 	remoteFiles, err := listRemoteFiles(ctx, client, remoteRoot)
@@ -74,22 +48,25 @@ func copySource(kubeConfig string, projectName string, projectPath string, skipW
 		return false, err
 	}
 
-	localFiles, err := collectLocalFiles(localRoot, skipWeb)
+	localFiles, err := collectLocalFiles(localRoot)
 	if err != nil {
 		return false, fmt.Errorf("walk local source tree: %w", err)
+	}
+	if err := addRequiredFiles(localFiles, localRoot, requiredFiles); err != nil {
+		return false, err
 	}
 
 	plan := buildSyncPlan(localFiles, remoteFiles)
 
 	filesAdded := 0
 	filesUpdated := 0
-	for _, f := range plan.toUpload {
-		if _, existed := remoteFiles[f.relPath]; existed {
+	for _, rel := range plan.toUpload {
+		if _, existed := remoteFiles[rel]; existed {
 			filesUpdated++
-			fmt.Printf("%s %s\n", squigglySym, f.relPath)
+			fmt.Printf("%s %s\n", squigglySym, rel)
 		} else {
 			filesAdded++
-			fmt.Printf("%s %s\n", plusSym, f.relPath)
+			fmt.Printf("%s %s\n", plusSym, rel)
 		}
 	}
 
@@ -99,7 +76,7 @@ func copySource(kubeConfig string, projectName string, projectPath string, skipW
 	}
 
 	if len(plan.toUpload) > 0 {
-		if err := streamTarUpload(ctx, client, projectName, plan.toUpload); err != nil {
+		if err := streamTarUpload(ctx, client, projectName, localRoot, plan.toUpload); err != nil {
 			return false, err
 		}
 	}
@@ -131,34 +108,49 @@ func copySource(kubeConfig string, projectName string, projectPath string, skipW
 	return true, nil
 }
 
-func listRemoteFiles(ctx context.Context, client *kube.Client, remoteRoot string) (map[string]remoteEntry, error) {
+func listRemoteFiles(ctx context.Context, client *kube.Client, remoteRoot string) (map[string]fileStamp, error) {
 	stdout, stderr, err := execInBuildPod(ctx, client, []string{
-		"find", remoteRoot, "-type", "f", "-exec", "stat", "-c", "%Y %s %n", "{}", "+",
+		"sh", "-c", `mkdir -p "$1" && find "$1" -type f -exec stat -c '%Y %s %n' {} +`, "sh", remoteRoot,
 	}, nil)
 	if err != nil {
-		if isMissingRemoteDirectory(stderr, err) {
-			return map[string]remoteEntry{}, nil
-		}
 		return nil, fmt.Errorf("list remote files: %w (stderr: %s)", err, strings.TrimSpace(stderr))
 	}
 	return parseRemoteStatOutput(stdout, remoteRoot), nil
 }
 
-func collectLocalFiles(localRoot string, skipWeb bool) (map[string]localFile, error) {
-	localFiles := map[string]localFile{}
+func collectLocalFiles(localRoot string) (map[string]fileStamp, error) {
+	localFiles := map[string]fileStamp{}
 
-	err := filepath.WalkDir(localRoot, func(p string, d os.DirEntry, walkErr error) error {
+	ignore, err := loadDockerignore(localRoot)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", dockerignoreFileName, err)
+	}
+
+	err = filepath.WalkDir(localRoot, func(p string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
+
+		relPath, err := filepath.Rel(localRoot, p)
+		if err != nil {
+			return err
+		}
+		relPath = filepath.ToSlash(relPath)
+
+		if relPath == "." {
+			return nil
+		}
+		ignored, err := ignore.MatchesOrParentMatches(relPath)
+		if err != nil {
+			return err
+		}
+		if ignored {
+			if d.IsDir() && !ignore.Exclusions() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if d.IsDir() {
-			name := d.Name()
-			if _, excluded := excludedDirectories[name]; excluded {
-				return filepath.SkipDir
-			}
-			if skipWeb && name == "web" {
-				return filepath.SkipDir
-			}
 			return nil
 		}
 
@@ -166,17 +158,7 @@ func collectLocalFiles(localRoot string, skipWeb bool) (map[string]localFile, er
 		if err != nil {
 			return err
 		}
-		relPath, err := filepath.Rel(localRoot, p)
-		if err != nil {
-			return err
-		}
-		relPath = filepath.ToSlash(relPath)
-		localFiles[relPath] = localFile{
-			relPath:   relPath,
-			localPath: p,
-			mtimeNs:   fi.ModTime().UnixNano(),
-			size:      fi.Size(),
-		}
+		localFiles[relPath] = fileStamp{mtime: fi.ModTime().Unix(), size: fi.Size()}
 		return nil
 	})
 	if err != nil {
@@ -186,57 +168,62 @@ func collectLocalFiles(localRoot string, skipWeb bool) (map[string]localFile, er
 	return localFiles, nil
 }
 
-func buildSyncPlan(localFiles map[string]localFile, remoteFiles map[string]remoteEntry) syncPlan {
-	plan := syncPlan{
-		toUpload: []localFile{},
-		toDelete: []string{},
-	}
-	seenRemote := make(map[string]struct{}, len(localFiles))
-
-	localKeys := make([]string, 0, len(localFiles))
-	for rel := range localFiles {
-		localKeys = append(localKeys, rel)
-	}
-	sort.Strings(localKeys)
-
-	for _, rel := range localKeys {
-		lf := localFiles[rel]
-		remote, ok := remoteFiles[rel]
-		if !ok || shouldUpload(lf, remote) {
-			plan.toUpload = append(plan.toUpload, lf)
+// addRequiredFiles adds files the build needs even if exclusions dropped them.
+// Like Docker, an ignored Dockerfile is still sent. Missing files are left for the build to report.
+func addRequiredFiles(localFiles map[string]fileStamp, localRoot string, requiredFiles []string) error {
+	for _, rel := range requiredFiles {
+		rel = path.Clean(rel)
+		if _, ok := localFiles[rel]; ok || !filepath.IsLocal(filepath.FromSlash(rel)) {
+			continue
 		}
-		seenRemote[rel] = struct{}{}
+		p := filepath.Join(localRoot, filepath.FromSlash(rel))
+		fi, err := os.Stat(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("stat required file %s: %w", rel, err)
+		}
+		if !fi.Mode().IsRegular() {
+			continue
+		}
+		localFiles[rel] = fileStamp{mtime: fi.ModTime().Unix(), size: fi.Size()}
+	}
+	return nil
+}
+
+func buildSyncPlan(localFiles, remoteFiles map[string]fileStamp) syncPlan {
+	var plan syncPlan
+	for rel, local := range localFiles {
+		remote, ok := remoteFiles[rel]
+		if !ok || local.size != remote.size || local.mtime > remote.mtime {
+			plan.toUpload = append(plan.toUpload, rel)
+		}
 	}
 
 	for rel := range remoteFiles {
-		if _, seen := seenRemote[rel]; !seen {
+		if _, exists := localFiles[rel]; !exists {
 			plan.toDelete = append(plan.toDelete, rel)
 		}
 	}
+	sort.Strings(plan.toUpload)
 	sort.Strings(plan.toDelete)
 
 	return plan
 }
 
-func shouldUpload(local localFile, remote remoteEntry) bool {
-	if local.size != remote.size {
-		return true
-	}
-	// Match prior SFTP behavior: if local file is not newer than remote, skip upload.
-	return local.mtimeNs/1_000_000_000 > remote.mtimeNs/1_000_000_000
-}
-
-func streamTarUpload(ctx context.Context, client *kube.Client, projectName string, files []localFile) error {
+func streamTarUpload(ctx context.Context, client *kube.Client, projectName, localRoot string, files []string) error {
 	pr, pw := io.Pipe()
 	errCh := make(chan error, 1)
 
 	go func() {
-		errCh <- writeTarStream(pw, projectName, files)
+		errCh <- writeTarStream(pw, projectName, localRoot, files)
 	}()
 
 	_, stderr, execErr := execInBuildPod(ctx, client, []string{
 		"tar", "xzf", "-", "-C", workspacePath,
 	}, pr)
+	_ = pr.CloseWithError(execErr)
 	streamErr := <-errCh
 
 	if streamErr != nil {
@@ -248,76 +235,50 @@ func streamTarUpload(ctx context.Context, client *kube.Client, projectName strin
 	return nil
 }
 
-func writeTarStream(pw *io.PipeWriter, projectName string, files []localFile) error {
+func writeTarStream(pw *io.PipeWriter, projectName, localRoot string, files []string) (err error) {
 	gzw := gzip.NewWriter(pw)
 	tw := tar.NewWriter(gzw)
+	defer func() {
+		err = errors.Join(err, tw.Close(), gzw.Close())
+		_ = pw.CloseWithError(err)
+	}()
 
-	for _, f := range files {
-		fi, err := os.Lstat(f.localPath)
+	for _, rel := range files {
+		localPath := filepath.Join(localRoot, filepath.FromSlash(rel))
+		fi, err := os.Lstat(localPath)
 		if err != nil {
-			_ = tw.Close()
-			_ = gzw.Close()
-			_ = pw.CloseWithError(err)
-			return fmt.Errorf("stat upload file %s: %w", f.relPath, err)
+			return fmt.Errorf("stat upload file %s: %w", rel, err)
 		}
 
 		linkTarget := ""
 		if fi.Mode()&os.ModeSymlink != 0 {
-			linkTarget, err = os.Readlink(f.localPath)
+			linkTarget, err = os.Readlink(localPath)
 			if err != nil {
-				_ = tw.Close()
-				_ = gzw.Close()
-				_ = pw.CloseWithError(err)
-				return fmt.Errorf("read symlink %s: %w", f.relPath, err)
+				return fmt.Errorf("read symlink %s: %w", rel, err)
 			}
 		}
 
 		hdr, err := tar.FileInfoHeader(fi, linkTarget)
 		if err != nil {
-			_ = tw.Close()
-			_ = gzw.Close()
-			_ = pw.CloseWithError(err)
-			return fmt.Errorf("create tar header %s: %w", f.relPath, err)
+			return fmt.Errorf("create tar header %s: %w", rel, err)
 		}
-		hdr.Name = path.Join(projectName, f.relPath)
+		hdr.Name = path.Join(projectName, rel)
 		hdr.Mode = int64(fi.Mode().Perm())
 		if err := tw.WriteHeader(hdr); err != nil {
-			_ = tw.Close()
-			_ = gzw.Close()
-			_ = pw.CloseWithError(err)
-			return fmt.Errorf("write tar header %s: %w", f.relPath, err)
+			return fmt.Errorf("write tar header %s: %w", rel, err)
 		}
 
 		if fi.Mode().IsRegular() {
-			r, err := os.Open(f.localPath)
+			r, err := os.Open(localPath)
 			if err != nil {
-				_ = tw.Close()
-				_ = gzw.Close()
-				_ = pw.CloseWithError(err)
-				return fmt.Errorf("open upload file %s: %w", f.relPath, err)
+				return fmt.Errorf("open upload file %s: %w", rel, err)
 			}
 			if _, err := io.Copy(tw, r); err != nil {
 				_ = r.Close()
-				_ = tw.Close()
-				_ = gzw.Close()
-				_ = pw.CloseWithError(err)
-				return fmt.Errorf("write tar payload %s: %w", f.relPath, err)
+				return fmt.Errorf("write tar payload %s: %w", rel, err)
 			}
 			_ = r.Close()
 		}
-	}
-
-	if err := tw.Close(); err != nil {
-		_ = gzw.Close()
-		_ = pw.CloseWithError(err)
-		return fmt.Errorf("close tar writer: %w", err)
-	}
-	if err := gzw.Close(); err != nil {
-		_ = pw.CloseWithError(err)
-		return fmt.Errorf("close gzip writer: %w", err)
-	}
-	if err := pw.Close(); err != nil {
-		return fmt.Errorf("close pipe writer: %w", err)
 	}
 
 	return nil
@@ -345,9 +306,9 @@ func deleteRemoteFiles(ctx context.Context, client *kube.Client, remoteRoot stri
 }
 
 // parses "<mtime seconds> <size> <absolute path>" lines and keys them by path
-func parseRemoteStatOutput(output string, remoteRoot string) map[string]remoteEntry {
+func parseRemoteStatOutput(output string, remoteRoot string) map[string]fileStamp {
 	prefix := path.Clean(remoteRoot) + "/"
-	entries := map[string]remoteEntry{}
+	entries := map[string]fileStamp{}
 	for line := range strings.SplitSeq(output, "\n") {
 		parts := strings.SplitN(line, " ", 3)
 		if len(parts) != 3 {
@@ -366,16 +327,7 @@ func parseRemoteStatOutput(output string, remoteRoot string) map[string]remoteEn
 		if err != nil {
 			continue
 		}
-		entries[rel] = remoteEntry{mtimeNs: mtimeSec * 1_000_000_000, size: size}
+		entries[rel] = fileStamp{mtime: mtimeSec, size: size}
 	}
 	return entries
-}
-
-func isMissingRemoteDirectory(stderr string, execErr error) bool {
-	if execErr == nil {
-		return false
-	}
-	msg := strings.ToLower(stderr + " " + execErr.Error())
-	return strings.Contains(msg, "no such file or directory") ||
-		strings.Contains(msg, "cannot access")
 }

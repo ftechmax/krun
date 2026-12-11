@@ -1,198 +1,111 @@
-# Build and Deploy (Current Implementation)
+# Build and deploy
 
-This document describes the current `krun build` and `krun deploy` behavior in this repo.
+Build and deploy use the shared `internal/kube` client. Kustomize rendering runs
+in-process, and Kubernetes operations use typed and dynamic clients without
+shelling out to `kubectl`.
 
-## Current State
+## Build pod
 
-- Build pod lifecycle is migrated to `client-go` (`internal/kube` shared client).
-- Source sync is migrated from SFTP/port-forwarding to pod exec + tar streaming.
-- Build command execution is migrated to pod exec via `client-go` `remotecommand`.
-- Deploy should use the same `client-go` + dynamic client approach (no `kubectl` dependency).
+`krun build` reuses `default/docker-build` to cache image layers and workspace
+files. The embedded manifest in `internal/krun/build/buildpod.go` defines an
+unprivileged rootless BuildKit container and a `buildkitd.toml` ConfigMap that
+marks `registry:5000` as plain HTTP. The workspace and BuildKit cache use
+`emptyDir`, so deleting the pod clears them.
 
-The remaining deploy work is to make this flow fully client-based end-to-end.
+The build path applies the manifest when the pod is not Running and watches for
+`PodReady=True`. A terminating pod still reports phase Running, so krun waits
+until it is gone before recreating it. `--flush` deletes the build resources
+before recreating them.
 
----
+## Source sync
 
-## Shared Kubernetes Client
+Source files are synced to `/var/workspace/<project>` through pod exec.
 
-`internal/kube/client.go` exposes:
+1. List remote files with `find`, collecting relative paths, modification times,
+   and sizes. A missing project directory is treated as empty.
+2. Walk the local project and apply the exclusions below.
+3. Upload files that are missing remotely, have a different size, or have a newer
+   local modification time (compared at whole-second precision).
+4. Stream changed files as tar+gzip to `tar xzf - -C /var/workspace`.
+5. Delete remote files absent from the local set. Deletion paths must remain
+   under the remote project root and are passed as NUL-delimited arguments.
 
-- `RestConfig`
-- `Clientset`
-- `DynamicClient`
-- `Mapper` (deferred, memory-cached REST mapper)
+Equal-size files with equal or older local timestamps are skipped; sync does
+not compare file contents. Output uses `+` for additions, `~` for updates, and
+`-` for deletions. With no changes, image building is skipped unless `--force`
+is set.
 
-This client is used by the refactored build pod lifecycle and source sync exec operations.
+### Exclusions
 
----
+A project-root `.dockerignore` defines the source exclusions using Docker's
+pattern matcher, including `**`, character classes, and `!` negations.
 
-## Build Flow
+Without a `.dockerignore`, krun excludes `.github`, `.vs`, `.git`, `.angular`,
+`bin`, `obj`, `node_modules`, `k8s`, and `docs` at any depth. When a
+`.dockerignore` exists, it replaces these defaults. Include those patterns
+in the file if you still want them excluded.
 
-## 1. Build Pod Existence Check
+Each selected service's Dockerfile is always synced because BuildKit
+reads it from the workspace. Previously synced files that become excluded
+are deleted on the next sync.
 
-`buildPodExists` uses typed client `Get` for `default/docker-build`.
+## Image build and push
 
-- `NotFound` -> pod does not exist.
-- Exists and `Status.Phase == Running` -> ready for use.
+`buildctl` runs inside the build pod with output streamed to the terminal. Each
+selected service is built from its configured Dockerfile and context and pushed
+to the configured registry with the `latest` tag in one step. If any service
+fails, `krun build` exits with status 1.
 
-## 2. Build Pod Apply
+## Deploy and remove
 
-`createBuildPod` decodes the embedded multi-doc YAML manifest and applies each object with:
+The project path comes from service discovery. Deploy and remove use
+`<overlays_dir>/<name>`, selected with `--overlay`. The name defaults to `local`
+and can be any single directory name, such as `staging` or `preview-123`.
 
-- dynamic client
-- REST mapper resolution by GVK
-- Server-Side Apply (`ApplyPatchType`, field manager `krun`, force=true)
+Set `overlays_dir` in the project's `krun.json` to change the directory:
 
-Current manifest includes:
-
-- `ConfigMap` (`docker-build-buildkitd`) with `buildkitd.toml` (marks `registry:5000` as plain HTTP)
-- `Pod` (`docker-build`) with:
-  - `docker-build` container running rootless BuildKit (`moby/buildkit:<version>-rootless`, uid 1000, not privileged)
-  - `/var/workspace` emptyDir for synced sources and an emptyDir for the BuildKit cache
-
-`createBuildPod` checks the existing pod first:
-
-- terminating -> wait until it is gone, then recreate
-- running a different image (for example the old privileged buildah pod) -> delete it and the legacy `docker-build-registries` ConfigMap, wait until gone, then recreate
-- running the current image -> reuse
-
-## 3. Wait for Pod Ready
-
-`waitForBuildPodReady` uses `watchtools.UntilWithSync` and waits for `PodReady=True` on `docker-build`.
-
-## 4. Build Pod Delete
-
-`deleteBuildPod` decodes the same manifest and deletes each object with dynamic client:
-
-- propagation policy: `Background`
-- `NotFound` ignored
-
-## 5. Wait for Deletion
-
-`waitForBuildPodGone` polls `Get` until the pod is `NotFound`. A terminating pod still reports phase `Running`, so phase alone is not enough.
-
-## 6. Source Sync (Stat-Based Remote-First)
-
-`copySource` now uses exec on the build pod, not SFTP.
-
-### 6.1 Remote listing
-
-Exec command:
-
-```sh
-find /var/workspace/<project> -type f -exec stat -c '%Y %s %n' {} +
+```json
+{
+  "overlays_dir": "deploy/overlays",
+  "services": [
+    { "name": "my-app-api", "path": "src/api", "dockerfile": ".", "context": "." }
+  ]
+}
 ```
 
-Parsed into:
+The directory defaults to `k8s/overlays/`. Relative paths are resolved from the
+directory containing `krun.json`; absolute paths are also accepted.
 
-- relative path (absolute path with the project root stripped)
-- mtime (seconds)
-- size (bytes)
+Common overlay names:
 
-If the project directory does not exist remotely, sync treats remote as empty (first run / after flush).
-
-### 6.2 Local listing
-
-Walk local project root and collect file metadata.
-
-Excluded directories:
-
-- `.github`
-- `.vs`
-- `.git`
-- `.angular`
-- `bin`
-- `obj`
-- `node_modules`
-- `k8s`
-- `docs`
-
-`web` is excluded when `--skip-web` is used.
-
-### 6.3 Delta rule (matches old SFTP semantics)
-
-A file is uploaded when:
-
-- it does not exist remotely, or
-- size differs, or
-- local mtime (seconds precision) is newer than remote mtime
-
-If local is equal/older and size matches, upload is skipped.
-
-### 6.4 Upload
-
-Changed files are tar+gzip streamed over exec:
-
-- writer: local goroutine (`archive/tar` + `compress/gzip`)
-- extractor in pod: `tar xzf - -C /var/workspace`
-- tar paths are rooted under `<project>/...`
-
-### 6.5 Delete
-
-Remote files not present locally are deleted via exec:
-
-- command: `xargs -0 -r rm -rf --`
-- paths are sanitized and must remain under `/var/workspace/<project>/`
-
-### 6.6 Sync output semantics
-
-- `+` added (remote missing)
-- `~` updated (remote existed and upload triggered)
-- `-` deleted (stale remote file removed)
-
-No deltas -> `No changes - project up to date`.
-
-## 7. Build and Push
-
-`buildAndPushImage` runs `buildctl` inside the build pod using `remotecommand`
-with stdout/stderr streamed to the local terminal. It builds and pushes in one step:
+| Overlay | Target |
+| --- | --- |
+| `local` (default) | Local machine development |
+| `development` | Dev/test server |
+| `production` | Production server |
 
 ```sh
-buildctl build --progress=plain --frontend=dockerfile.v0 \
-  --local context=<context dir> --local dockerfile=<dockerfile dir> \
-  --output type=image,name=<registry>/<service>:latest,push=true
+krun deploy my-app
+krun deploy my-app --overlay development --use-remote-registry
+krun deploy my-app --overlay production --use-remote-registry
+krun remove my-app --overlay development
 ```
 
-If any service fails to build, `krun build` exits with status 1.
+Overlay selection is independent of registry selection and kubeconfig.
+Select the target cluster with `--kubeconfig`. `delete` remains an alias for
+removal. The `--environment` flag has been replaced by `--overlay`.
 
----
+krun renders the selected overlay, replaces local-registry references
+with the selected registry, and applies or deletes the objects through the
+dynamic client and REST mapper. Apply uses server-side apply with field manager
+`krun` and forced field ownership; deletion uses background propagation and
+ignores resources that are already absent.
 
-## Deploy Flow (Current)
+`--create-namespace` creates missing target namespaces, excluding namespaces
+supplied by the manifests. Without the flag, krun does not make these extra
+Namespace API calls.
 
-Deploy should follow the same Go Kubernetes client approach used by build:
-
-- render: kustomize libraries in-process (no `kubectl kustomize` shell-out)
-- registry replacement: mutate rendered objects in memory before apply
-- apply/delete: decode manifests and use dynamic client + REST mapper for server-side apply and delete
-- restart: only for Deployment/StatefulSet targets that already exist in the cluster (patch pod template annotation)
-
-Result: deploy no longer depends on the `kubectl` binary and uses the shared `internal/kube` client stack end-to-end.
-
----
-
-## Validation Performed
-
-The new sync behavior was validated using:
-
-```sh
-go run ./cmd/krun build awesome-app3-api --force --skip-web
-```
-
-Observed results:
-
-- Add file (`src/api/AwesomeApp3.Api/Controllers/TestController.cs`) -> `Added: 1 Updated: 0 Deleted: 0`
-- Modify file (`src/api/AwesomeApp3.Api/Controllers/ExampleController.cs`) -> `Added: 0 Updated: 1 Deleted: 0`
-- Delete file (`src/api/AwesomeApp3.Api/Controllers/TestController.cs`) -> `Added: 0 Updated: 0 Deleted: 1`
-- No changes -> `No changes - project up to date`
-
----
-
-## Dependencies
-
-Build refactor relies on:
-
-- `k8s.io/client-go`
-- `k8s.io/apimachinery`
-- `k8s.io/api`
-
-Notably, SFTP/SSH are no longer used by source sync runtime logic.
+After apply, Deployment and StatefulSet targets receive a rollout-restart
+annotation unless `--no-restart` is set. Targets absent at restart time are
+skipped. `--use-remote-registry` selects the remote registry from
+`krun-config.json`.

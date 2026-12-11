@@ -15,8 +15,7 @@ import (
 func newTestRegistry() (*SessionRegistry, *startTracker) {
 	tracker := &startTracker{}
 	r := &SessionRegistry{
-		sessions: map[string]map[string]*forwardHandle{},
-		shared:   map[string]*sharedForward{},
+		shared: map[contracts.PortForward]*sharedForward{},
 	}
 	r.startForwardFn = tracker.start
 	return r, tracker
@@ -60,21 +59,18 @@ func TestSelectPodForPortForwardPrefersReadyRunning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("select pod: %v", err)
 	}
-	if pod.Name != "worker-a" {
-		t.Fatalf("expected worker-a, got %s", pod.Name)
+	if pod.Name != "worker-c" {
+		t.Fatalf("expected first ready pod worker-c, got %s", pod.Name)
 	}
 }
 
-func TestSelectPodForPortForwardFallsBackToPending(t *testing.T) {
-	pod, err := selectPodForPortForward([]corev1.Pod{
+func TestSelectPodForPortForwardRequiresRunningPod(t *testing.T) {
+	_, err := selectPodForPortForward([]corev1.Pod{
 		makePod("done", corev1.PodSucceeded, true),
 		makePod("starting", corev1.PodPending, false),
 	})
-	if err != nil {
-		t.Fatalf("select pod: %v", err)
-	}
-	if pod.Name != "starting" {
-		t.Fatalf("expected starting, got %s", pod.Name)
+	if err == nil {
+		t.Fatal("expected an error when no pod is running")
 	}
 }
 
@@ -112,7 +108,7 @@ func TestResolveServiceTargetPortUsesNamedTargetPort(t *testing.T) {
 	}
 }
 
-func TestResolveServiceTargetPortFallsBackToRequestedPort(t *testing.T) {
+func TestResolveServiceTargetPortRejectsMissingServicePort(t *testing.T) {
 	service := corev1.Service{
 		Spec: corev1.ServiceSpec{
 			Ports: []corev1.ServicePort{
@@ -124,12 +120,8 @@ func TestResolveServiceTargetPortFallsBackToRequestedPort(t *testing.T) {
 		},
 	}
 
-	targetPort, err := resolveServiceTargetPort(service, corev1.Pod{}, 9090)
-	if err != nil {
-		t.Fatalf("resolve target port: %v", err)
-	}
-	if targetPort != 9090 {
-		t.Fatalf("expected 9090, got %d", targetPort)
+	if _, err := resolveServiceTargetPort(service, corev1.Pod{}, 9090); err == nil {
+		t.Fatal("expected an error for a port the service does not expose")
 	}
 }
 
@@ -147,8 +139,39 @@ func TestUpsertSharesForwardAcrossSessions(t *testing.T) {
 	if tracker.count() != 1 {
 		t.Fatalf("expected 1 startForward call, got %d", tracker.count())
 	}
-	if r.shared[portForwardKey(redis[0])].refCount != 2 {
-		t.Fatalf("expected refCount 2, got %d", r.shared[portForwardKey(redis[0])].refCount)
+	if len(r.shared[redis[0]].users) != 2 {
+		t.Fatalf("expected user count 2, got %d", len(r.shared[redis[0]].users))
+	}
+}
+
+func TestUpsertDeduplicatesWithinSession(t *testing.T) {
+	r, tracker := newTestRegistry()
+	redis := makeForward("default", "redis", 6379)
+	if err := r.Upsert("session-a", []contracts.PortForward{redis, redis}); err != nil {
+		t.Fatal(err)
+	}
+	if tracker.count() != 1 || len(r.shared[redis].users) != 1 {
+		t.Fatal("duplicate dependency acquired the forward twice")
+	}
+	r.Remove("session-a")
+	if len(r.shared) != 0 {
+		t.Fatal("duplicate dependency left a forward behind")
+	}
+}
+
+func TestBoundLocalPortUsesAllocationForOriginalSpec(t *testing.T) {
+	r, tracker := newTestRegistry()
+	forward := contracts.PortForward{Namespace: "krun-system", Service: "manager", RemotePort: 8080}
+	r.startForwardFn = func(spec contracts.PortForward) (*forwardHandle, error) {
+		handle, err := tracker.start(spec)
+		handle.spec.LocalPort = 39481
+		return handle, err
+	}
+	if err := r.Upsert("manager", []contracts.PortForward{forward}); err != nil {
+		t.Fatal(err)
+	}
+	if port, ok := r.BoundLocalPort("manager", forward); !ok || port != 39481 {
+		t.Fatalf("bound port = %d, found = %v", port, ok)
 	}
 }
 
@@ -156,20 +179,18 @@ func TestRemoveOneSessionKeepsSharedForward(t *testing.T) {
 	r, _ := newTestRegistry()
 	redis := []contracts.PortForward{makeForward("default", "redis", 6379)}
 
-	r.Upsert("session-a", redis)
-	r.Upsert("session-b", redis)
+	mustUpsert(t, r, "session-a", redis)
+	mustUpsert(t, r, "session-b", redis)
 
-	if err := r.Remove("session-a"); err != nil {
-		t.Fatalf("remove session-a: %v", err)
-	}
+	r.Remove("session-a")
 
-	key := portForwardKey(redis[0])
+	key := redis[0]
 	sf, ok := r.shared[key]
 	if !ok {
 		t.Fatal("shared forward was removed while session-b still uses it")
 	}
-	if sf.refCount != 1 {
-		t.Fatalf("expected refCount 1, got %d", sf.refCount)
+	if len(sf.users) != 1 {
+		t.Fatalf("expected user count 1, got %d", len(sf.users))
 	}
 }
 
@@ -177,8 +198,8 @@ func TestRemoveLastSessionStopsSharedForward(t *testing.T) {
 	r, _ := newTestRegistry()
 	redis := []contracts.PortForward{makeForward("default", "redis", 6379)}
 
-	r.Upsert("session-a", redis)
-	r.Upsert("session-b", redis)
+	mustUpsert(t, r, "session-a", redis)
+	mustUpsert(t, r, "session-b", redis)
 	r.Remove("session-a")
 	r.Remove("session-b")
 
@@ -195,28 +216,23 @@ func TestClearStopsAllSharedForwards(t *testing.T) {
 		makeForward("default", "rabbitmq", 5672),
 	}
 
-	r.Upsert("session-a", redis)
-	r.Upsert("session-b", rabbit)
+	mustUpsert(t, r, "session-a", redis)
+	mustUpsert(t, r, "session-b", rabbit)
 
-	if err := r.Clear(); err != nil {
-		t.Fatalf("clear: %v", err)
-	}
+	r.Clear()
 
 	if len(r.shared) != 0 {
 		t.Fatalf("expected shared map to be empty, got %d entries", len(r.shared))
 	}
-	if len(r.sessions) != 0 {
-		t.Fatalf("expected sessions map to be empty, got %d entries", len(r.sessions))
-	}
 }
 
-func TestUpsertRollsBackSharedRefsOnStartFailure(t *testing.T) {
+func TestUpsertRollsBackOwnershipOnStartFailure(t *testing.T) {
 	r, _ := newTestRegistry()
 	redis := makeForward("default", "redis", 6379)
 	bad := makeForward("default", "badservice", 9999)
 
 	// Session A owns redis.
-	r.Upsert("session-a", []contracts.PortForward{redis})
+	mustUpsert(t, r, "session-a", []contracts.PortForward{redis})
 
 	// Override startForwardFn to fail on the bad service.
 	r.startForwardFn = func(fwd contracts.PortForward) (*forwardHandle, error) {
@@ -234,15 +250,15 @@ func TestUpsertRollsBackSharedRefsOnStartFailure(t *testing.T) {
 		t.Fatal("expected error from upsert, got nil")
 	}
 
-	// Redis shared refCount should remain 1 (rolled back).
-	key := portForwardKey(redis)
-	if r.shared[key].refCount != 1 {
-		t.Fatalf("expected refCount 1 after rollback, got %d", r.shared[key].refCount)
+	// Only session-a should still own redis after rollback.
+	key := redis
+	if len(r.shared[key].users) != 1 {
+		t.Fatalf("expected user count 1 after rollback, got %d", len(r.shared[key].users))
 	}
 
 	// Session B should not exist.
-	if _, ok := r.sessions["session-b"]; ok {
-		t.Fatal("session-b should not exist after failed upsert")
+	if r.shared[redis].users["session-b"] {
+		t.Fatal("session-b retained ownership after failed upsert")
 	}
 }
 
@@ -251,18 +267,79 @@ func TestUpsertReplacingForwardsReleasesOldShared(t *testing.T) {
 	redis := []contracts.PortForward{makeForward("default", "redis", 6379)}
 	rabbit := []contracts.PortForward{makeForward("default", "rabbitmq", 5672)}
 
-	r.Upsert("session-a", redis)
+	mustUpsert(t, r, "session-a", redis)
 	// Replace session-a's forwards: drop redis, add rabbitmq.
-	r.Upsert("session-a", rabbit)
+	mustUpsert(t, r, "session-a", rabbit)
 
-	redisKey := portForwardKey(redis[0])
+	redisKey := redis[0]
 	if _, ok := r.shared[redisKey]; ok {
 		t.Fatal("redis shared forward should have been cleaned up")
 	}
 
-	rabbitKey := portForwardKey(rabbit[0])
+	rabbitKey := rabbit[0]
 	if _, ok := r.shared[rabbitKey]; !ok {
 		t.Fatal("rabbitmq shared forward should exist")
+	}
+}
+
+func TestUpsertReplacingForwardsKeepsOverlappingHandle(t *testing.T) {
+	r, tracker := newTestRegistry()
+	redis := makeForward("default", "redis", 6379)
+	rabbit := makeForward("default", "rabbitmq", 5672)
+	postgres := makeForward("default", "postgres", 5432)
+
+	if err := r.Upsert("session-a", []contracts.PortForward{redis, rabbit}); err != nil {
+		t.Fatalf("initial upsert: %v", err)
+	}
+	redisKey := redis
+	originalRedis := r.shared[redisKey].handle
+
+	if err := r.Upsert("session-a", []contracts.PortForward{redis, postgres}); err != nil {
+		t.Fatalf("replacement upsert: %v", err)
+	}
+	if tracker.count() != 3 {
+		t.Fatalf("expected only the new postgres forward to start, total starts = %d", tracker.count())
+	}
+	if got := r.shared[redisKey].handle; got != originalRedis {
+		t.Fatal("replacement restarted the overlapping redis forward")
+	}
+	if _, ok := r.shared[rabbit]; ok {
+		t.Fatal("obsolete rabbitmq forward was retained")
+	}
+	if _, ok := r.shared[postgres]; !ok {
+		t.Fatal("new postgres forward was not registered")
+	}
+}
+
+func TestFailedReplacementKeepsExistingForwardAndStopsNewOne(t *testing.T) {
+	r, tracker := newTestRegistry()
+	redis := makeForward("default", "redis", 6379)
+	postgres := makeForward("default", "postgres", 5432)
+	bad := makeForward("default", "missing", 9999)
+	stopped := false
+	r.startForwardFn = func(spec contracts.PortForward) (*forwardHandle, error) {
+		if spec == bad {
+			return nil, fmt.Errorf("service unavailable")
+		}
+		handle, err := tracker.start(spec)
+		if spec == postgres {
+			handle.cancel = func() { stopped = true }
+		}
+		return handle, err
+	}
+	if err := r.Upsert("session", []contracts.PortForward{redis}); err != nil {
+		t.Fatal(err)
+	}
+	original := r.shared[redis].handle
+	if err := r.Upsert("session", []contracts.PortForward{redis, postgres, bad}); err == nil {
+		t.Fatal("expected replacement to fail")
+	}
+	if !stopped || len(r.shared) != 1 || r.shared[redis].handle != original || !r.shared[redis].users["session"] {
+		t.Fatal("failed replacement did not roll back only its new forward")
+	}
+	r.Remove("unknown-session")
+	if len(r.shared) != 1 {
+		t.Fatal("removing an unknown session stopped an active forward")
 	}
 }
 
@@ -283,5 +360,12 @@ func makePod(name string, phase corev1.PodPhase, ready bool) corev1.Pod {
 				},
 			},
 		},
+	}
+}
+
+func mustUpsert(t *testing.T, r *SessionRegistry, sessionKey string, forwards []contracts.PortForward) {
+	t.Helper()
+	if err := r.Upsert(sessionKey, forwards); err != nil {
+		t.Fatal(err)
 	}
 }

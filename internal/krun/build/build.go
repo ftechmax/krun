@@ -13,29 +13,28 @@ import (
 	"github.com/ftechmax/krun/internal/utils"
 )
 
-var config cfg.Config
-
 const workspacePath = "/var/workspace"
 const buildPodName = "docker-build"
 
-func Build(projectName string, servicesToBuild []cfg.Service, skipWeb bool, force bool, flush bool, cfg cfg.Config) error {
-	config = cfg
-
+func Build(projectName string, services []cfg.Service, force bool, flush bool, config cfg.Config) error {
 	fmt.Printf("Building project %s\n", projectName)
 
-	if flush {
-		flushBuildPod(config.KubeConfig)
+	client, err := kube.NewClient(config.KubeConfig)
+	if err != nil {
+		return fmt.Errorf("create kube client: %w", err)
 	}
 
-	if err := createBuildPod(config.KubeConfig); err != nil {
+	if flush {
+		flushBuildPod(client)
+	}
+
+	if err := createBuildPod(client); err != nil {
 		return fmt.Errorf("start build container: %w", err)
 	}
 
-	projectPath := ""
-	if config.ProjectPaths != nil {
-		projectPath = config.ProjectPaths[projectName]
-	}
-	needsBuild, err := copySource(config.KubeConfig, projectName, projectPath, skipWeb)
+	localRoot := filepath.Join(config.Path, config.Projects[projectName].Path)
+
+	needsBuild, err := copySource(client, projectName, localRoot, dockerfilePaths(services))
 	if err != nil {
 		return fmt.Errorf("copy source: %w", err)
 	}
@@ -44,18 +43,10 @@ func Build(projectName string, servicesToBuild []cfg.Service, skipWeb bool, forc
 		return nil
 	}
 
-	client, err := kube.NewClient(config.KubeConfig)
-	if err != nil {
-		return fmt.Errorf("create kube client: %w", err)
-	}
-
 	var failed []string
-	for _, s := range servicesToBuild {
-		if skipWeb && filepath.Base(s.Path) == "web" {
-			continue
-		}
+	for _, s := range services {
 		if err := buildAndPushImage(client, s, config.Registry); err != nil {
-			fmt.Println(utils.Colorize(fmt.Sprintf("Build failed for %s: %s", s.Name, err.Error()), utils.Red))
+			utils.Errf("Build failed for %s: %s", s.Name, err.Error())
 			failed = append(failed, s.Name)
 		}
 	}
@@ -65,25 +56,39 @@ func Build(projectName string, servicesToBuild []cfg.Service, skipWeb bool, forc
 	return nil
 }
 
-// flushBuildPod deletes the build pod to clear its caches. Failures are reported but not fatal.
-func flushBuildPod(kubeConfig string) {
-	exists, err := buildPodExists(kubeConfig)
+// flushBuildPod deletes the build pod to clear its caches. Failures are reported but not fatal;
+// createBuildPod waits for a terminating pod before recreating it.
+func flushBuildPod(client *kube.Client) {
+	exists, err := buildPodExists(client)
 	if err != nil {
-		fmt.Println(utils.Colorize(fmt.Sprintf("Failed to check existing build pod for flush: %s", err.Error()), utils.Red))
+		utils.Errf("Failed to check existing build pod for flush: %s", err.Error())
 		return
 	}
 	if !exists {
 		return
 	}
-	fmt.Println(utils.Colorize("Deleting existing build pod", utils.Yellow))
-	if err := deleteBuildPod(kubeConfig); err != nil {
-		fmt.Println(utils.Colorize(fmt.Sprintf("Failed to delete existing build pod: %s", err.Error()), utils.Red))
+	utils.Warnf("Deleting existing build pod")
+	if err := deleteBuildPod(client); err != nil {
+		utils.Errf("Failed to delete existing build pod: %s", err.Error())
 	}
+}
+
+// dockerfilePaths returns each service's Dockerfile relative to the project root.
+func dockerfilePaths(services []cfg.Service) []string {
+	paths := make([]string, 0, len(services))
+	for _, s := range services {
+		paths = append(paths, path.Join(serviceDockerfileDir(s), "Dockerfile"))
+	}
+	return paths
+}
+
+func serviceDockerfileDir(service cfg.Service) string {
+	return path.Join(filepath.ToSlash(service.Path), filepath.ToSlash(service.Dockerfile))
 }
 
 func buildctlArgs(service cfg.Service, registry string) []string {
 	contextPath := path.Join(workspacePath, service.Project, filepath.ToSlash(service.Context))
-	dockerfileDir := path.Join(workspacePath, service.Project, filepath.ToSlash(service.Path), filepath.ToSlash(service.Dockerfile))
+	dockerfileDir := path.Join(workspacePath, service.Project, serviceDockerfileDir(service))
 	image := fmt.Sprintf("%s/%s:latest", registry, service.Name)
 
 	return []string{

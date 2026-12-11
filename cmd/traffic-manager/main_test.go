@@ -11,22 +11,18 @@ import (
 	"testing"
 
 	"github.com/ftechmax/krun/internal/contracts"
+	"github.com/ftechmax/krun/internal/managerauth"
 	"github.com/ftechmax/krun/internal/traffic-manager/agent"
-	sessionregistry "github.com/ftechmax/krun/internal/traffic-manager/session"
-	streamrelay "github.com/ftechmax/krun/internal/traffic-manager/stream"
 )
 
 func TestSessionsLifecycle(t *testing.T) {
-	resetSessionState(t)
 	fake := &fakeInjector{}
-	sidecarBridge = fake
-	handler := newHandler()
+	s := newTestServer(fake)
+	handler := newHandler(s)
 
 	createPayload, _ := json.Marshal(contracts.CreateDebugSessionRequest{
 		ServiceName: "orders-api",
 		ServicePort: 8080,
-		LocalPort:   5000,
-		ClientID:    "dev-1",
 	})
 	createReq := newAuthedRequest(http.MethodPost, "/v1/sessions", bytes.NewReader(createPayload))
 	createRec := httptest.NewRecorder()
@@ -47,9 +43,6 @@ func TestSessionsLifecycle(t *testing.T) {
 	}
 	if created.Namespace != "default" {
 		t.Fatalf("expected default namespace, got %q", created.Namespace)
-	}
-	if created.Workload != "orders-api" {
-		t.Fatalf("expected workload default to service_name, got %q", created.Workload)
 	}
 
 	listReq := newAuthedRequest(http.MethodGet, "/v1/sessions", nil)
@@ -94,12 +87,21 @@ func TestSessionsLifecycle(t *testing.T) {
 	}
 }
 
-func TestCreateSessionValidation(t *testing.T) {
-	resetSessionState(t)
-	sidecarBridge = &fakeInjector{}
-	handler := newHandler()
+func TestManagerAuthenticationFailsClosedWithoutVerifier(t *testing.T) {
+	t.Setenv(managerauth.TokenHashEnv, "")
+	if _, err := configuredAuthTokenHash(); err == nil {
+		t.Fatal("expected missing manager verifier to fail")
+	}
+	t.Setenv(managerauth.TokenHashEnv, "not-a-digest")
+	if _, err := configuredAuthTokenHash(); err == nil {
+		t.Fatal("expected malformed manager verifier to fail")
+	}
+}
 
-	payload := []byte(`{"service_name":"orders-api","service_port":8080}`)
+func TestCreateSessionValidation(t *testing.T) {
+	handler := newHandler(newTestServer(&fakeInjector{}))
+
+	payload := []byte(`{"service_name":"orders-api"}`)
 	req := newAuthedRequest(http.MethodPost, "/v1/sessions", bytes.NewReader(payload))
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -110,9 +112,7 @@ func TestCreateSessionValidation(t *testing.T) {
 }
 
 func TestSessionMethodsAndNotFound(t *testing.T) {
-	resetSessionState(t)
-	sidecarBridge = &fakeInjector{}
-	handler := newHandler()
+	handler := newHandler(newTestServer(&fakeInjector{}))
 
 	methodReq := newAuthedRequest(http.MethodPut, "/v1/sessions", nil)
 	methodRec := httptest.NewRecorder()
@@ -130,17 +130,14 @@ func TestSessionMethodsAndNotFound(t *testing.T) {
 }
 
 func TestCreateSessionRollsBackWhenInjectFails(t *testing.T) {
-	resetSessionState(t)
-	sidecarBridge = &fakeInjector{
+	s := newTestServer(&fakeInjector{
 		injectErr: errors.New("inject failed"),
-	}
-	handler := newHandler()
+	})
+	handler := newHandler(s)
 
 	createPayload, _ := json.Marshal(contracts.CreateDebugSessionRequest{
 		ServiceName: "orders-api",
 		ServicePort: 8080,
-		LocalPort:   5000,
-		ClientID:    "dev-1",
 	})
 	createReq := newAuthedRequest(http.MethodPost, "/v1/sessions", bytes.NewReader(createPayload))
 	createRec := httptest.NewRecorder()
@@ -163,18 +160,13 @@ func TestCreateSessionRollsBackWhenInjectFails(t *testing.T) {
 }
 
 func TestDeleteSessionReturnsServerErrorWhenRemoveFails(t *testing.T) {
-	resetSessionState(t)
-	fake := &fakeInjector{
+	handler := newHandler(newTestServer(&fakeInjector{
 		removeErr: errors.New("remove failed"),
-	}
-	sidecarBridge = fake
-	handler := newHandler()
+	}))
 
 	createPayload, _ := json.Marshal(contracts.CreateDebugSessionRequest{
 		ServiceName: "orders-api",
 		ServicePort: 8080,
-		LocalPort:   5000,
-		ClientID:    "dev-1",
 	})
 	createReq := newAuthedRequest(http.MethodPost, "/v1/sessions", bytes.NewReader(createPayload))
 	createRec := httptest.NewRecorder()
@@ -207,17 +199,14 @@ func TestDeleteSessionReturnsServerErrorWhenRemoveFails(t *testing.T) {
 }
 
 func TestDeleteSessionIgnoresMissingWorkloadOnRemove(t *testing.T) {
-	resetSessionState(t)
-	sidecarBridge = &fakeInjector{
+	s := newTestServer(&fakeInjector{
 		removeErr: agent.ErrWorkloadNotFound,
-	}
-	handler := newHandler()
+	})
+	handler := newHandler(s)
 
 	createPayload, _ := json.Marshal(contracts.CreateDebugSessionRequest{
 		ServiceName: "orders-api",
 		ServicePort: 8080,
-		LocalPort:   5000,
-		ClientID:    "dev-1",
 	})
 	createReq := newAuthedRequest(http.MethodPost, "/v1/sessions", bytes.NewReader(createPayload))
 	createRec := httptest.NewRecorder()
@@ -239,8 +228,7 @@ func TestDeleteSessionIgnoresMissingWorkloadOnRemove(t *testing.T) {
 }
 
 func TestStreamAttachMethodNotAllowed(t *testing.T) {
-	resetSessionState(t)
-	handler := newHandler()
+	handler := newHandler(newTestServer(&fakeInjector{}))
 
 	req := newAuthedRequest(http.MethodPost, "/v1/stream/agent", nil)
 	rec := httptest.NewRecorder()
@@ -251,13 +239,11 @@ func TestStreamAttachMethodNotAllowed(t *testing.T) {
 }
 
 func TestStreamAttachRequiresValidSessionAndToken(t *testing.T) {
-	resetSessionState(t)
+	s := newTestServer(&fakeInjector{})
 
-	created, err := sessionRegistry.Create(contracts.CreateDebugSessionRequest{
+	created, err := s.sessions.Create(contracts.CreateDebugSessionRequest{
 		ServiceName: "orders-api",
 		ServicePort: 8080,
-		LocalPort:   5000,
-		ClientID:    "dev-1",
 	})
 	if err != nil {
 		t.Fatalf("create session: %v", err)
@@ -265,25 +251,38 @@ func TestStreamAttachRequiresValidSessionAndToken(t *testing.T) {
 
 	missingToken := newAuthedRequest(http.MethodGet, "/v1/stream/agent?session_id="+created.SessionID, nil)
 	missingTokenRec := httptest.NewRecorder()
-	handleStreamAttach(missingTokenRec, missingToken, contracts.StreamRoleAgent)
+	s.handleStreamAttach(missingTokenRec, missingToken, contracts.StreamRoleAgent)
 	if missingTokenRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected status 401, got %d", missingTokenRec.Code)
 	}
 
-	invalidSession := newAuthedRequest(http.MethodGet, "/v1/stream/agent?session_id=unknown&session_token=abc", nil)
+	headerToken := newAuthedRequest(http.MethodGet, "/v1/stream/agent?session_id="+created.SessionID, nil)
+	headerToken.Header.Set(streamSessionTokenHeader, created.SessionToken)
+	if _, err := s.resolveStreamSession(headerToken); err != nil {
+		t.Fatalf("header token was rejected: %v", err)
+	}
+
+	for _, token := range []string{"wrong-token", created.SessionToken[:len(created.SessionToken)-1]} {
+		request := newAuthedRequest(http.MethodGet, "/v1/stream/agent?session_id="+created.SessionID, nil)
+		request.Header.Set(streamSessionTokenHeader, token)
+		if _, err := s.resolveStreamSession(request); !errors.Is(err, errStreamUnauthorized) {
+			t.Fatalf("invalid stream token %q must be rejected, got %v", token, err)
+		}
+	}
+
+	invalidSession := newAuthedRequest(http.MethodGet, "/v1/stream/agent?session_id=unknown", nil)
+	invalidSession.Header.Set(streamSessionTokenHeader, "abc")
 	invalidSessionRec := httptest.NewRecorder()
-	handleStreamAttach(invalidSessionRec, invalidSession, contracts.StreamRoleAgent)
+	s.handleStreamAttach(invalidSessionRec, invalidSession, contracts.StreamRoleAgent)
 	if invalidSessionRec.Code != http.StatusNotFound {
 		t.Fatalf("expected status 404, got %d", invalidSessionRec.Code)
 	}
 }
 
 func TestCleanupDanglingAgents(t *testing.T) {
-	resetSessionState(t)
 	fake := &fakeInjector{}
-	sidecarBridge = fake
 
-	if err := cleanupDanglingAgents(context.Background()); err != nil {
+	if err := newTestServer(fake).cleanupDanglingAgents(context.Background()); err != nil {
 		t.Fatalf("cleanup dangling agents: %v", err)
 	}
 	if fake.cleanupCalls != 1 {
@@ -292,24 +291,23 @@ func TestCleanupDanglingAgents(t *testing.T) {
 }
 
 func TestCleanupDanglingAgentsReturnsError(t *testing.T) {
-	resetSessionState(t)
 	cleanupErr := errors.New("cleanup failed")
 	fake := &fakeInjector{
 		cleanupErr: cleanupErr,
 	}
-	sidecarBridge = fake
 
-	err := cleanupDanglingAgents(context.Background())
+	err := newTestServer(fake).cleanupDanglingAgents(context.Background())
 	if !errors.Is(err, cleanupErr) {
 		t.Fatalf("expected cleanup error %v, got %v", cleanupErr, err)
 	}
 }
 
-func resetSessionState(t *testing.T) {
-	t.Helper()
-	sessionRegistry = sessionregistry.NewDebugSessionRegistry()
-	sidecarBridge = agent.NoopInjector{}
-	relayRegistry = streamrelay.NewSessionRelayRegistry()
+func newTestServer(injector agent.Injector) *server {
+	digest, err := managerauth.ParseDigest(managerauth.Digest(testAuthToken))
+	if err != nil {
+		panic(err)
+	}
+	return newServer(injector, digest)
 }
 
 type fakeInjector struct {
@@ -338,10 +336,6 @@ func (f *fakeInjector) Cleanup(_ context.Context) error {
 
 const testAuthToken = "test-auth-token"
 
-func init() {
-	managerAuthToken = testAuthToken
-}
-
 // newAuthedRequest builds a test request carrying the session-API auth
 // token. Harmless on unauthenticated routes (healthz, streams).
 func newAuthedRequest(method string, target string, body io.Reader) *http.Request {
@@ -351,8 +345,7 @@ func newAuthedRequest(method string, target string, body io.Reader) *http.Reques
 }
 
 func TestSessionsRequireAuthToken(t *testing.T) {
-	sessionRegistry.Clear()
-	handler := newHandler()
+	handler := newHandler(newTestServer(&fakeInjector{}))
 
 	noToken := httptest.NewRequest(http.MethodGet, "/v1/sessions", nil)
 	rec := httptest.NewRecorder()
@@ -367,6 +360,14 @@ func TestSessionsRequireAuthToken(t *testing.T) {
 	handler.ServeHTTP(rec, wrongToken)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 with wrong token, got %d", rec.Code)
+	}
+
+	truncatedToken := httptest.NewRequest(http.MethodGet, "/v1/sessions", nil)
+	truncatedToken.Header.Set(authTokenHeader, testAuthToken[:len(testAuthToken)-1])
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, truncatedToken)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with truncated token, got %d", rec.Code)
 	}
 
 	rec = httptest.NewRecorder()

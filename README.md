@@ -1,207 +1,28 @@
 # krun
 
-A command-line tool for building, deploying, and debugging microservices in Kubernetes environments.
-
-## Why krun?
-
-Working with microservices on Kubernetes usually means somehow handling Docker builds, kubectl commands, and other local setups just to test a change. krun wraps all of that into a single CLI:
-
-- **Build** Docker images inside your cluster so no local Docker install is required.
-- **Deploy** projects with one command.
-- **Debug** a live service by intercepting its cluster traffic and routing it to your local machine, so you can set breakpoints against real requests without mocking anything.
-
-The debug workflow is where krun will really make a difference: enable debug mode, launch your app locally, and traffic that would normally hit the pod flows to your local app instead. Your app can call other cluster services as normal, and you can set breakpoints and inspect variables in your local IDE while handling real requests from the cluster.
-
-This tool pairs perfectly with services made with my [msa-templates](https://github.com/ftechmax/msa-templates) project, but it can be used with any Kubernetes-deployed app.
-
-## Features
-
-- Build Docker images for services
-- Deploy services to Kubernetes
-- Enable/disable debug mode for services using the in-cluster krun runtime
+Build, deploy, and debug Kubernetes services from one CLI. Build images inside
+the cluster without local Docker, deploy Kustomize overlays, and route cluster
+traffic to a local app for debugging.
 
 ## Installation
 
-1. Get the latest version of `krun` from the [releases page](https://github.com/ftechmax/krun/releases).
+1. Download the archive for your platform from [Releases](https://github.com/ftechmax/krun/releases).
+2. Extract `krun` and `krun-helper` together into a directory on your `PATH`.
+3. Create the two configuration files below.
 
-2. Unzip the downloaded file to a directory in your `PATH`, or add the directory to your `PATH`.
+You need a Kubernetes cluster and a container registry reachable from it.
+krun uses `~/.kube/config`; pass `--kubeconfig <path>` to select another file.
 
-3. Place a `krun-config.json` file **next to the `krun` binary** to configure your source directory and Docker registries. See the [krun-config.json](#krun-configjson) section for details.
+## Configuration
 
-4. Place a `krun.json` file in the root of your project repository to define your services. See the [krun.json](#krunjson) section for details.
+### krun-config.json
 
-5. Install the runtime components in your cluster
-
-   ```sh
-   krun debug runtime install
-   ```
-
-   You can also apply the release manifest directly if you prefer:
-
-   ```sh
-   kubectl apply -f https://github.com/ftechmax/krun/releases/latest/download/krun-traffic-manager.yaml
-   ```
-
-6. Follow the [debugging instructions](#debugging-with-krun-runtime) to set up your project for debugging with the krun runtime.
-
-## Quick Start
-
-Before enabling debug, set `intercept_port` in `krun.json` to the local port your app listens on (for example, `http://localhost:5000` from `launchSettings.json`). Ensure the value is unique per service.
-
-1. Enable debug mode for a service:
-
-```sh
-krun debug enable <service>
-```
-
-2. List active debug sessions:
-
-```sh
-krun debug list
-```
-
-3. Check local helper daemon status (without starting it):
-
-```sh
-krun debug helper status
-```
-
-4. Disable debug mode when finished:
-
-```sh
-krun debug disable <service>
-```
-
-## Usage
-
-```
-krun [global options] <command> [command options] <service>
-```
-
-### Global Options
-
-- `--kubeconfig <path>`: Path to kubeconfig file (default: `~/.kube/config`)
-
-### Commands
-
-- `help`  
-  Show help message.
-
-- `version`
-  Show version information.
-
-- `list`
-  List all discovered services and projects. Useful for verifying that `krun` has found your `krun.json` files.
-
-  ```sh
-  krun list
-  ```
-
-- `build [--skip-web, --force, --flush] <project|service>`  
-  Build a project or specific service.
-  Builds run inside a persistent `docker-build` pod in your cluster that caches layers and workspace files between builds. Use `--skip-web` to skip building the web service, `--force` to force a rebuild even if the source has not changed, and `--flush` to delete the existing build pod before building (clearing any cached layers or copied workspace files).
-
-  ```sh
-  krun build awesome-app
-  krun build awesome-app-api
-  krun build --skip-web awesome-app
-  krun build --skip-web --force awesome-app
-  krun build --flush awesome-app
-  ```
-
-- `deploy [--use-remote-registry, --no-restart] <project>`  
-  Deploy a project.  
-  Use `--use-remote-registry` to deploy using the remote Docker registry defined in `krun-config.json`. If not specified, it will use the local Docker registry. Use `--no-restart` to skip the rollout restart after applying manifests.
-
-  ```sh
-  krun deploy awesome-app
-  krun deploy --use-remote-registry awesome-app
-  krun deploy --no-restart awesome-app
-  ```
-
-- `delete <project>`
-  Delete a deployed project and its resources from the cluster.
-
-  ```sh
-  krun delete awesome-app
-  ```
-
-- `debug list`  
-  List active debug sessions.
-
-  ```sh
-  krun debug list
-  ```
-
-- `debug enable <service> [--container <container>]`
-  Enable debug mode for a service using the in-cluster krun runtime.
-
-  ```sh
-  krun debug enable awesome-app-api
-  ```
-
-  > NOTE: Debug mode launches the `krun-helper` daemon which requires **elevated privileges** (Windows UAC / Linux sudo) to modify your hosts file and set up port-forwards.
-
-  Debug mode needs a local port configured for your developer machine. Set `intercept_port` in `krun.json` to the port your app listens on locally. Normally you want this to match the `launchSettings.json` `applicationUrl` (for example, `http://localhost:5000`). Ensure the value is unique per service so multiple debug sessions do not conflict.
-
-  Use the `--container` option to specify which container to debug if your pod has multiple containers.
-
-  ```sh
-  krun debug enable awesome-app-api --container awesome-app-api
-  ```
-
-- `debug disable <service>`  
-  Disable debug mode for a service.
-
-  ```sh
-  krun debug disable awesome-app-api
-  ```
-
-- `debug helper status`
-  Check whether the local elevated `krun-helper` daemon is currently running.
-
-  ```sh
-  krun debug helper status
-  ```
-
-- `debug helper stop`
-  Stop the local `krun-helper` daemon.
-
-  ```sh
-  krun debug helper stop
-  ```
-
-- `debug runtime install`  
-  Install or upgrade the in-cluster debug runtime resources.
-
-  ```sh
-  krun debug runtime install
-  ```
-
-- `debug runtime status`  
-  Check if the in-cluster debug runtime is healthy and version-aligned.
-
-  ```sh
-  krun debug runtime status
-  ```
-
-- `debug runtime uninstall`  
-  Remove the in-cluster debug runtime resources.
-
-  ```sh
-  krun debug runtime uninstall
-  ```
-
-## krun-config.json
-
-The [krun-config.json](https://github.com/ftechmax/krun/blob/main/krun-config.json) file configures how `krun` interacts with your Kubernetes environment, Docker registries, and source code. This file must be placed **next to the `krun` binary**. Below is a description of each field:
-
-### Example
+Place this file next to the `krun` binary:
 
 ```json
 {
   "source": {
-    "path": "c:/git/",
+    "path": "~/git/",
     "search_depth": 1
   },
   "local_registry": "registry:5000",
@@ -209,188 +30,116 @@ The [krun-config.json](https://github.com/ftechmax/krun/blob/main/krun-config.js
 }
 ```
 
-### Field Reference
+`source.path` is the directory to search for projects; `search_depth` sets how
+many directory levels to search. Builds push to `local_registry`. Deploy uses
+that registry unless you pass `--use-remote-registry`.
 
-- **`source`**
-  - `path`: Root directory where your project source code is located. `krun` will recursively search this directory for `krun.json` files to discover services.
-  - `search_depth`: How many directory levels deep to search for `krun.json` files in `path`.
+### krun.json
 
-- **`local_registry`**: Address of your local Docker registry (used for local builds). This can include a path segment (for example `registry:5000/myuser`).
-
-- **`remote_registry`**: Address of the remote Docker registry (used for deploying non-local builds).
-
-> Notes  
-> Ensure all paths use forward slashes or are properly escaped for your operating system.
-
-## krun.json
-
-The `krun.json` file is used by `krun` to detect available services in your defined source folder. It should be placed in the root of your project repository and contains an array of service definitions.
-
-The **project name** is derived from the directory that contains the `krun.json` file. For example, if the file is located at `c:/git/awesome-app/krun.json`, the project name will be `awesome-app`. This is the name you use in commands like `krun build awesome-app` and `krun deploy awesome-app`.
-
-### Example
-
-```json
-[
-  {
-    "name": "awesome-app-worker",
-    "path": "src/worker",
-    "dockerfile": "AwesomeApp.Worker",
-    "context": "src/",
-    "service_dependencies": [
-      { "host": "awesome-app-cache", "port": 6379 },
-      { "host": "rabbitmq.default.svc", "port": 5672 },
-      { "host": "ferretdb.ferretdb-system.svc", "port": 27017 }
-    ]
-  },
-  {
-    "name": "awesome-app-api",
-    "path": "src/api",
-    "dockerfile": "AwesomeApp.Api",
-    "context": "src/",
-    "service_dependencies": [
-      { "host": "awesome-app-cache", "port": 6379 },
-      { "host": "rabbitmq.default.svc", "port": 5672 }
-    ]
-  },
-  {
-    "name": "awesome-app-web",
-    "path": "src/web",
-    "dockerfile": ".",
-    "context": "src/web"
-  }
-]
-```
-
-### Field Reference
-
-- **`name`**: The name of the service as it will be referenced in commands. Make sure this matches the name in your `deployment.yaml` files.
-
-- **`namespace`** (optional): The Kubernetes namespace the service is deployed to. This is used during debug mode to reach the correct workload.
-
-  > NOTE: The default is `default` if not specified.
-
-- **`path`**: The relative path to the service directory from the root of your project. This is where the Dockerfile and source code for the service are located.
-
-- **`dockerfile`**: The path where the Dockerfile is located relative to the `path` directory. If the Dockerfile is in the service directory, you can use `"."`.
-
-- **`context`**: The build context for the Docker image. This is the directory that will be sent to the Docker daemon during the build process. If you have a shared project between multiple services, you can set this to the parent directory of the service directories as shown in the example.
-
-- **`container_port`** (optional): The port of the container running inside the service pod. This is used for debugging and should match the port exposed by your service container.
-
-  > NOTE: The default is `8080` if not specified.
-
-- **`intercept_port`** (optional): The local port that your app listens on when running a debug session. This should match the port your service uses when run locally and be unique per service to avoid conflicts.
-
-  > NOTE: The default is `5000` if not specified.
-
-- **`service_dependencies`** (optional): Service hostnames your local app must resolve during a debug session. Each dependency also triggers a local port-forward so calls go to the cluster.
-  - `host`: DNS name used by the application (for example `rabbitmq.default.svc`).
-  - `namespace`: Namespace of the dependency service (optional if `host` includes it).
-  - `service`: Service name in Kubernetes (optional if `host` includes it).
-  - `port`: Port to forward locally (local and remote ports are the same).
-
-### Host Aliases
-
-Some operators (for example MongoDB) generate connection strings that use pod-specific DNS names instead of the service name. When the hostname in a connection string does not match the `host` of any service dependency, you can use `aliases` to add extra hosts-file entries that also resolve to `127.0.0.1`. Traffic is still forwarded through the same port-forward as the parent dependency.
+Place this file in your project root. The directory name becomes the project
+name: `~/git/my-app/krun.json` defines the project `my-app`.
 
 ```json
 {
-  "host": "mongo.default.svc",
-  "port": 27017,
-  "aliases": ["mongodb-server-0.mongo.default.svc.cluster.local"]
+  "overlays_dir": "k8s/overlays/",
+  "services": [
+    {
+      "name": "my-app-api",
+      "namespace": "default",
+      "path": "src/api",
+      "dockerfile": ".",
+      "context": ".",
+      "container": "api",
+      "container_port": 8080,
+      "intercept_port": 5000,
+      "service_dependencies": [
+        { "host": "rabbitmq.default.svc", "port": 5672 }
+      ]
+    }
+  ]
 }
 ```
 
-In this example both `mongo.default.svc` and `mongodb-server-0.mongo.default.svc.cluster.local` will resolve to `127.0.0.1`, and traffic on port `27017` will be forwarded to the `mongo` service in the cluster.
+`overlays_dir` defaults to `k8s/overlays/`. Relative paths start at the project
+root; absolute paths are also accepted. `--overlay staging` selects its
+`staging` subdirectory; the default overlay is `local`.
 
-## Debugging with krun Runtime
+Each entry in `services` configures one service:
 
-To debug a service using the krun runtime, first install the runtime components in your cluster and then enable debug mode for the target service.
+| Field | Meaning |
+| --- | --- |
+| `name` | Service name used in commands; match the deployed workload's name. |
+| `namespace` | Kubernetes namespace. Default: `default`. |
+| `path` | Service directory, relative to the project root. |
+| `dockerfile` | Directory containing `Dockerfile`, relative to `path`. |
+| `context` | Build context, relative to the project root. |
+| `container` | Container for debug `.env` export. Required when multiple containers remain after excluding the traffic-agent, unless `--container` is passed. The flag overrides this field. |
+| `container_port` | Port intercepted in the pod. Default: `8080`. |
+| `intercept_port` | Local app port. Default: `5000`; use a different port for each service you debug together. |
+| `service_dependencies` | Cluster services to forward locally while debugging. |
 
-### Prerequisites
+Each dependency needs a `host` and `port`. Set `service` and `namespace` if they
+cannot be inferred from the host. Optional `aliases` lists additional hostnames
+that should use the same forward.
 
-Ensure your project launches as a console application (which is the default profile).
+## Build and deploy
 
-Debug mode requires **elevated privileges** because the `krun-helper` daemon modifies your hosts file and sets up port-forwards. On Windows you will see a UAC prompt, on Linux/macOS the helper is started with `sudo`.
+```sh
+krun list
+krun build my-app
+krun deploy my-app --overlay local
+krun remove my-app --overlay local
+```
 
-Install the runtime components once per cluster:
+`build` also accepts a service name. Use `--force` to rebuild unchanged source
+or `--flush` to clear the cluster build cache. A project-root `.dockerignore`
+controls which source files are synced.
+
+Deploy applies the selected overlay and restarts its Deployments and
+StatefulSets. Options:
+
+- `--use-remote-registry`: replace local registry references with `remote_registry`.
+- `--no-restart`: skip the rollout restart.
+- `--create-namespace`: create missing target namespaces.
+
+`delete` is another name for `remove`.
+
+## Debug
+
+Set `intercept_port` to the port your local app listens on. Install the debug
+runtime once per cluster, then enable a service:
 
 ```sh
 krun debug runtime install
+krun debug enable my-app-api
 ```
 
-### Enabling Debug Mode
+Enable writes the pod's app environment to `.env` in the service directory.
+Configure your app to load that file, then run it locally in your IDE. Cluster
+traffic now reaches your local app; `service_dependencies` are forwarded from
+the cluster and their hostnames resolve locally.
 
-To enable debug mode for a service, use the following command:
+For pods with multiple application containers, set `"container": "api"` on the
+service in `krun.json` or pass `--container <name>` to `debug enable`. The flag
+overrides the configured name. Without either, `.env` export automatically
+selects a sole application container, excluding the injected traffic-agent.
+The first enable prompts for elevation (Windows UAC or Linux sudo) so the hosts
+writer can update your hosts file.
 
 ```sh
-krun debug enable <service>
+krun debug list
+krun debug disable my-app-api
 ```
 
-### Optional: Enable traffic-agent diagnostics
+Disable restores cluster traffic and removes the generated `.env` file.
 
-To log iptables rules and redirect counters from the traffic-agent, set an env var on the traffic-manager deployment:
+| Command | Purpose |
+| --- | --- |
+| `krun debug helper status` | Check the local helper. |
+| `krun debug helper stop` | Stop the helper and hosts writer; remove krun's hosts entries and the sessions' `.env` files. Sessions stay in the cluster until disabled. |
+| `krun debug runtime status` | Check the cluster runtime. |
+| `krun debug runtime uninstall` | Remove the cluster runtime. |
 
-```sh
-kubectl -n krun-system set env deployment/krun-traffic-manager KRUN_AGENT_DIAGNOSTICS=true
-```
-
-Unset it when you are done:
-
-```sh
-kubectl -n krun-system unset env deployment/krun-traffic-manager KRUN_AGENT_DIAGNOSTICS
-```
-
-### Disabling Debug Mode
-
-To disable debug mode for a service, use the following command:
-
-```sh
-krun debug disable <service>
-```
-
-### Inject Kubernetes Environment Variables
-
-When debug mode is enabled, krun creates a `.env` file in the service directory containing the environment variables from the running pod. Kubernetes-injected service discovery variables and system variables are filtered out automatically, leaving only app-relevant configuration.
-
-Your application needs a dotenv library to load the `.env` file at startup. Most languages have one:
-
-#### C# (.NET)
-
-Install the [DotNetEnv](https://www.nuget.org/packages/DotNetEnv) NuGet package:
-
-```sh
-dotnet add package DotNetEnv
-```
-
-Add the `.env` file to your configuration. `TraversePath()` walks up parent directories to find it, so it works regardless of working directory:
-
-```csharp
-var builder = WebApplication.CreateBuilder(args);
-
-builder.Configuration.AddDotNetEnv(".env", LoadOptions.TraversePath());
-```
-
-#### Go
-
-Use [godotenv](https://github.com/joho/godotenv):
-
-```go
-import "github.com/joho/godotenv"
-
-func main() {
-    godotenv.Load("../.env")
-    // ...
-}
-```
-
-#### Node.js
-
-Use [dotenv](https://www.npmjs.com/package/dotenv):
-
-```js
-require('dotenv').config({ path: '../.env' })
-```
-
-> **Note:** The `.env` file path is relative to your application's working directory. Since krun writes the file to the service directory (the `path` from `krun.json`), you typically need `../.env` when your app runs from a subdirectory.
+Use `krun <command> --help` for command options. See [build and deploy](docs/build-deploy.md),
+[debugging architecture](docs/debug.md), or [development](docs/development.md)
+for more detail.

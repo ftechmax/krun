@@ -3,67 +3,148 @@
 package debug
 
 import (
-	"reflect"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
-func TestBuildLinuxLaunchSpecUsesDetachedBinaryForRoot(t *testing.T) {
-	spec, err := buildLinuxLaunchSpec("/tmp/krun-helper", []string{"--kubeconfig", "/tmp/config"}, 0, "/usr/bin/sudo", "/usr/bin/pkexec")
-	if err != nil {
-		t.Fatalf("build launch spec: %v", err)
-	}
+func TestStartElevatedProcessUsesSudo(t *testing.T) {
+	for _, exitCode := range []string{"0", "7"} {
+		t.Run("sudo exit "+exitCode, func(t *testing.T) {
+			dir := t.TempDir()
+			capture := filepath.Join(dir, "args")
+			stub := "#!/bin/sh\nprintf '%s\\000' \"$@\" > \"$KRUN_TEST_SUDO_ARGS\"\nexit \"$KRUN_TEST_SUDO_EXIT\"\n"
+			if err := os.WriteFile(filepath.Join(dir, "sudo"), []byte(stub), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir)
+			t.Setenv("KRUN_TEST_SUDO_ARGS", capture)
+			t.Setenv("KRUN_TEST_SUDO_EXIT", exitCode)
 
-	if spec.path != "/tmp/krun-helper" {
-		t.Fatalf("expected helper binary path, got %q", spec.path)
-	}
-	if !spec.detached {
-		t.Fatalf("expected detached launch for root")
-	}
+			err := startElevatedProcess("/tmp/krun helper;literal", []string{"hosts-daemon", "--socket", "/tmp/hosts socket;literal"})
+			if exitCode == "0" {
+				if err != nil {
+					t.Fatalf("start hosts writer: %v", err)
+				}
+			} else {
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) || exitErr.ExitCode() != 7 {
+					t.Fatalf("expected sudo exit status 7, got %v", err)
+				}
+			}
 
-	wantArgs := []string{"--kubeconfig", "/tmp/config"}
-	if !reflect.DeepEqual(spec.args, wantArgs) {
-		t.Fatalf("unexpected args: want %v, got %v", wantArgs, spec.args)
+			data, err := os.ReadFile(capture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
+			want := []string{"-b", "--", "/tmp/krun helper;literal", "hosts-daemon", "--socket", "/tmp/hosts socket;literal"}
+			if !slices.Equal(got, want) {
+				t.Fatalf("sudo arguments = %q, want %q", got, want)
+			}
+		})
 	}
 }
 
-func TestBuildLinuxLaunchSpecPrefersSudo(t *testing.T) {
-	spec, err := buildLinuxLaunchSpec("/tmp/krun-helper", []string{"--kubeconfig", "/tmp/config"}, 1000, "/usr/bin/sudo", "/usr/bin/pkexec")
-	if err != nil {
-		t.Fatalf("build launch spec: %v", err)
-	}
-
-	if spec.path != "/usr/bin/sudo" {
-		t.Fatalf("expected sudo launcher, got %q", spec.path)
-	}
-	if spec.detached {
-		t.Fatalf("expected sudo launch to stay attached to the prompting process")
-	}
-
-	wantArgs := []string{"-b", "--", "/tmp/krun-helper", "--kubeconfig", "/tmp/config"}
-	if !reflect.DeepEqual(spec.args, wantArgs) {
-		t.Fatalf("unexpected args: want %v, got %v", wantArgs, spec.args)
+func TestStartElevatedProcessRequiresSudo(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	err := startElevatedProcess("/tmp/krun-helper", []string{"hosts-daemon"})
+	if err == nil || !strings.Contains(err.Error(), "install sudo") {
+		t.Fatalf("expected an instruction to install sudo, got %v", err)
 	}
 }
 
-func TestBuildLinuxLaunchSpecFallsBackToPkexec(t *testing.T) {
-	spec, err := buildLinuxLaunchSpec("/tmp/krun-helper", []string{"--kubeconfig", "/tmp/config"}, 1000, "", "/usr/bin/pkexec")
+// sudo -b leaves a process behind for as long as the hosts writer runs. It must
+// not hold krun's own stdout or stderr, or `$(krun debug enable ...)` hangs.
+func TestStartElevatedProcessReleasesCallerOutput(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "pid")
+	stub := "#!/bin/sh\necho 'sudo notice' >&2\n/bin/sleep 60 &\necho $! > \"$KRUN_TEST_PID\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "sudo"), []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("KRUN_TEST_PID", pidFile)
+	t.Cleanup(func() {
+		if pid, err := os.ReadFile(pidFile); err == nil {
+			_ = exec.Command("/bin/kill", strings.TrimSpace(string(pid))).Run()
+		}
+	})
+
+	// The test binary stands in for krun, running in its own process so that
+	// its output closes only when every holder has let go.
+	const childEnv = "KRUN_TEST_ELEVATE_CHILD"
+	output, childOutput, err := os.Pipe()
 	if err != nil {
-		t.Fatalf("build launch spec: %v", err)
+		t.Fatal(err)
 	}
-
-	if spec.path != "/usr/bin/pkexec" {
-		t.Fatalf("expected pkexec launcher, got %q", spec.path)
+	defer func() { _ = output.Close() }()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestStartElevatedProcessChild$")
+	cmd.Env = append(os.Environ(), childEnv+"=1")
+	cmd.Stdout = childOutput
+	cmd.Stderr = childOutput
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
 	}
+	_ = childOutput.Close()
 
-	wantArgs := []string{"/bin/sh", "-c", pkexecDetachScript, "sh", "/tmp/krun-helper", "--kubeconfig", "/tmp/config"}
-	if !reflect.DeepEqual(spec.args, wantArgs) {
-		t.Fatalf("unexpected args: want %v, got %v", wantArgs, spec.args)
+	if err := output.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(output)
+	if err != nil {
+		t.Fatalf("output is still held after the CLI exited: %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("child: %v\n%s", err, data)
+	}
+	if !strings.Contains(string(data), "sudo notice") {
+		t.Fatalf("sudo's output was not relayed: %q", data)
 	}
 }
 
-func TestBuildLinuxLaunchSpecErrorsWithoutElevationTool(t *testing.T) {
-	_, err := buildLinuxLaunchSpec("/tmp/krun-helper", nil, 1000, "", "")
-	if err == nil {
-		t.Fatalf("expected error without sudo or pkexec")
+func TestStartElevatedProcessChild(t *testing.T) {
+	if os.Getenv("KRUN_TEST_ELEVATE_CHILD") == "" {
+		t.Skip("run by TestStartElevatedProcessReleasesCallerOutput")
+	}
+	if err := startElevatedProcess("/tmp/krun-helper", []string{"hosts-daemon"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond) // Let the relay copy sudo's output.
+}
+
+func TestStartElevatedProcessShowsSudoFailure(t *testing.T) {
+	dir := t.TempDir()
+	stub := "#!/bin/sh\necho 'user is not in the sudoers file' >&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "sudo"), []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	captured, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := os.Stderr
+	os.Stderr = writer
+	startErr := startElevatedProcess("/tmp/krun-helper", []string{"hosts-daemon"})
+	os.Stderr = original
+	_ = writer.Close()
+
+	if startErr == nil {
+		t.Fatal("expected sudo's failure to be returned")
+	}
+	data, err := io.ReadAll(captured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "not in the sudoers file") {
+		t.Fatalf("sudo's reason was lost: %q", data)
 	}
 }

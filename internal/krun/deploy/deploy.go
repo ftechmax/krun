@@ -6,18 +6,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	cfg "github.com/ftechmax/krun/internal/config"
 	"github.com/ftechmax/krun/internal/kube"
-	"github.com/ftechmax/krun/internal/utils"
+	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
@@ -32,121 +32,75 @@ const (
 	restartedAtAnnotation = "kubectl.kubernetes.io/restartedAt"
 )
 
-func Deploy(projectName string, config cfg.Config, restart bool) {
+func Deploy(projectName string, config cfg.Config, restart bool, createNamespace bool) error {
 	fmt.Printf("Deploying %s (use remote registry: %v)\n", projectName, config.Registry == config.RemoteRegistry)
 
 	client, err := kube.NewClient(config.KubeConfig)
 	if err != nil {
-		fmt.Println(utils.Colorize(fmt.Sprintf("Failed to create Kubernetes client: %s", err.Error()), utils.Red))
-		return
+		return fmt.Errorf("create Kubernetes client: %w", err)
 	}
 
-	targets, err := handle(context.Background(), client, config, projectName, false)
+	targets, err := handle(context.Background(), client, config, projectName, false, createNamespace)
 	if err != nil {
-		fmt.Println(utils.Colorize(fmt.Sprintf("Deploy failed: %s", err.Error()), utils.Red))
-		return
+		return fmt.Errorf("deploy failed: %w", err)
 	}
 
 	if restart && len(targets) > 0 {
 		if err := restartWorkloads(context.Background(), client, targets); err != nil {
-			fmt.Println(utils.Colorize(fmt.Sprintf("Restart failed: %s", err.Error()), utils.Red))
+			return fmt.Errorf("restart failed: %w", err)
 		}
 	}
+	return nil
 }
 
-func Delete(projectName string, config cfg.Config) {
+func Delete(projectName string, config cfg.Config) error {
 	fmt.Printf("Deleting %s\n", projectName)
 	client, err := kube.NewClient(config.KubeConfig)
 	if err != nil {
-		fmt.Println(utils.Colorize(fmt.Sprintf("Failed to create Kubernetes client: %s", err.Error()), utils.Red))
-		return
+		return fmt.Errorf("create Kubernetes client: %w", err)
 	}
 
-	if _, err := handle(context.Background(), client, config, projectName, true); err != nil {
-		fmt.Println(utils.Colorize(fmt.Sprintf("Delete failed: %s", err.Error()), utils.Red))
+	if _, err := handle(context.Background(), client, config, projectName, true, false); err != nil {
+		return fmt.Errorf("delete failed: %w", err)
 	}
+	return nil
 }
 
-func handle(ctx context.Context, client *kube.Client, config cfg.Config, projectName string, deleteMode bool) ([]restartTarget, error) {
-	overlayPaths, err := resolveOverlayPaths(config, projectName)
+func handle(ctx context.Context, client *kube.Client, config cfg.Config, projectName string, deleteMode bool, createNamespace bool) ([]restartTarget, error) {
+	overlayPath, err := resolveOverlayPath(config, projectName)
 	if err != nil {
 		return nil, err
 	}
 
-	var restartCandidates []*unstructured.Unstructured
-	for _, overlayPath := range overlayPaths {
-		objs, err := RenderKustomizeObjects(overlayPath)
-		if err != nil {
-			return nil, fmt.Errorf("render kustomize %s: %w", overlayPath, err)
-		}
-
-		replaceRegistryInObjects(objs, config.LocalRegistry, config.Registry)
-		if deleteMode {
-			if err := DeleteObjects(ctx, client, objs); err != nil {
-				return nil, fmt.Errorf("delete objects from %s: %w", overlayPath, err)
-			}
-			continue
-		}
-
-		if err := ApplyObjects(ctx, client, objs); err != nil {
-			return nil, fmt.Errorf("apply objects from %s: %w", overlayPath, err)
-		}
-		restartCandidates = append(restartCandidates, objs...)
+	objs, err := RenderKustomizeObjects(overlayPath)
+	if err != nil {
+		return nil, fmt.Errorf("render kustomize %s: %w", overlayPath, err)
 	}
-
-	return collectRestartTargets(restartCandidates), nil
+	replaceRegistryInObjects(objs, config.LocalRegistry, config.Registry)
+	if deleteMode {
+		return nil, DeleteObjects(ctx, client, objs)
+	}
+	if createNamespace {
+		if err := ensureNamespaces(ctx, client, objs); err != nil {
+			return nil, err
+		}
+	}
+	if err := ApplyObjects(ctx, client, objs); err != nil {
+		return nil, err
+	}
+	return collectRestartTargets(objs), nil
 }
 
-func resolveOverlayPaths(config cfg.Config, projectName string) ([]string, error) {
-	projectRelPath := projectName
-	if config.ProjectPaths != nil {
-		if p, ok := config.ProjectPaths[projectName]; ok && p != "" {
-			projectRelPath = p
-		}
+func resolveOverlayPath(config cfg.Config, projectName string) (string, error) {
+	if strings.TrimSpace(config.Overlay) == "" || config.Overlay == "." || config.Overlay == ".." || strings.ContainsAny(config.Overlay, `/\`) {
+		return "", fmt.Errorf("invalid overlay name %q: use a single directory name", config.Overlay)
 	}
-
-	servicePath := filepath.Join(config.KrunSourceConfig.Path, projectRelPath)
-	k8sPath := filepath.Join(servicePath, "k8s")
-	k8sCloudPath := filepath.Join(k8sPath, "cloud")
-	k8sEdgePath := filepath.Join(k8sPath, "edge")
-
-	if isDir(k8sCloudPath) {
-		overlayPaths := []string{
-			filepath.Join(k8sCloudPath, "overlays", "local"),
-			filepath.Join(k8sEdgePath, "overlays", "local"),
-		}
-		for _, p := range overlayPaths {
-			if !isDir(p) {
-				return nil, fmt.Errorf("kustomize overlay not found: %s", p)
-			}
-		}
-		return overlayPaths, nil
+	project := config.Projects[projectName]
+	overlaysDir := project.OverlaysDir
+	if !filepath.IsAbs(overlaysDir) {
+		overlaysDir = filepath.Join(config.Path, project.Path, overlaysDir)
 	}
-
-	localOverlay := filepath.Join(k8sPath, "overlays", "local")
-	if isDir(localOverlay) {
-		return []string{localOverlay}, nil
-	}
-
-	if hasKustomization(k8sPath) {
-		return []string{k8sPath}, nil
-	}
-
-	return nil, fmt.Errorf("kustomize overlay not found: %s", localOverlay)
-}
-
-func isDir(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
-}
-
-func hasKustomization(dir string) bool {
-	for _, name := range []string{"kustomization.yaml", "kustomization.yml", "Kustomization"} {
-		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
-			return true
-		}
-	}
-	return false
+	return filepath.Join(overlaysDir, config.Overlay), nil
 }
 
 func RenderKustomizeObjects(overlayPath string) ([]*unstructured.Unstructured, error) {
@@ -159,12 +113,20 @@ func RenderKustomizeObjects(overlayPath string) ([]*unstructured.Unstructured, e
 		return nil, err
 	}
 
-	manifestYAML, err := resMap.AsYaml()
-	if err != nil {
-		return nil, fmt.Errorf("render manifest yaml: %w", err)
+	objects := make([]*unstructured.Unstructured, 0, resMap.Size())
+	for _, resource := range resMap.Resources() {
+		fields, err := resource.Map()
+		if err != nil {
+			return nil, err
+		}
+		// Kubernetes unstructured objects use int64 for integer fields.
+		fields, err = runtime.DefaultUnstructuredConverter.ToUnstructured(&fields)
+		if err != nil {
+			return nil, err
+		}
+		objects = append(objects, &unstructured.Unstructured{Object: fields})
 	}
-
-	return DecodeManifestObjects(manifestYAML)
+	return objects, nil
 }
 
 func DecodeManifestObjects(manifestYAML []byte) ([]*unstructured.Unstructured, error) {
@@ -216,6 +178,36 @@ func replaceRegistryInValue(value any, from, to string) any {
 	default:
 		return value
 	}
+}
+
+// ensureNamespaces creates missing target namespaces for an explicitly
+// requested --create-namespace deployment.
+func ensureNamespaces(ctx context.Context, client *kube.Client, objs []*unstructured.Unstructured) error {
+	provided := map[string]bool{}
+	for _, obj := range objs {
+		if obj.GetKind() == "Namespace" {
+			provided[strings.TrimSpace(obj.GetName())] = true
+		}
+	}
+
+	for _, obj := range objs {
+		namespace := obj.GetNamespace()
+		if namespace == "" || provided[namespace] {
+			continue
+		}
+		provided[namespace] = true
+		_, err := client.Clientset.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: namespace},
+		}, metav1.CreateOptions{})
+		if k8serrors.IsAlreadyExists(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("create namespace %s: %w", namespace, err)
+		}
+		fmt.Printf("Created namespace %s\n", namespace)
+	}
+	return nil
 }
 
 func ApplyObjects(ctx context.Context, client *kube.Client, objs []*unstructured.Unstructured) error {
@@ -272,7 +264,7 @@ type restartTarget struct {
 
 func collectRestartTargets(objs []*unstructured.Unstructured) []restartTarget {
 	targets := make([]restartTarget, 0)
-	seen := map[string]struct{}{}
+	seen := map[restartTarget]struct{}{}
 
 	for _, obj := range objs {
 		switch obj.GetKind() {
@@ -289,11 +281,10 @@ func collectRestartTargets(objs []*unstructured.Unstructured) []restartTarget {
 			name:      obj.GetName(),
 			namespace: obj.GetNamespace(),
 		}
-		key := fmt.Sprintf("%s|%s|%s|%s|%s", target.gvk.Group, target.gvk.Version, target.gvk.Kind, target.namespace, target.name)
-		if _, ok := seen[key]; ok {
+		if _, ok := seen[target]; ok {
 			continue
 		}
-		seen[key] = struct{}{}
+		seen[target] = struct{}{}
 		targets = append(targets, target)
 	}
 
@@ -324,14 +315,8 @@ func restartWorkloads(ctx context.Context, client *kube.Client, targets []restar
 		}
 
 		ri := resourceInterface(client.DynamicClient, mapping, target.namespace)
-		if _, err := ri.Get(ctx, target.name, metav1.GetOptions{}); err != nil {
-			if k8serrors.IsNotFound(err) {
-				continue
-			}
-			return fmt.Errorf("check %s %s exists: %w", target.gvk.Kind, target.name, err)
-		}
 
-		if _, err := ri.Patch(ctx, target.name, types.MergePatchType, patchData, metav1.PatchOptions{}); err != nil {
+		if _, err := ri.Patch(ctx, target.name, types.MergePatchType, patchData, metav1.PatchOptions{}); err != nil && !k8serrors.IsNotFound(err) {
 			return fmt.Errorf("restart %s %s: %w", target.gvk.Kind, target.name, err)
 		}
 	}

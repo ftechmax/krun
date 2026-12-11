@@ -5,11 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/ftechmax/krun/internal/contracts"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,16 +20,14 @@ import (
 )
 
 const (
-	DefaultContainerName   = "krun-traffic-agent"
-	DefaultImage           = "docker.io/ftechmax/krun-traffic-agent:latest"
-	DefaultImagePullPolicy = "IfNotPresent"
-	DefaultManagerAddress  = "http://krun-traffic-manager.krun-system.svc:8080"
-	DefaultProbePort       = 8082
-	InjectedLabelKey       = "krun.ftechmax.net/traffic-agent-injected"
-	injectedLabelValue     = "true"
-	// OriginalProbesAnnotation stores the pre-rewrite probe specs so
+	defaultImage          = "docker.io/ftechmax/krun-traffic-agent:latest"
+	defaultManagerAddress = "http://krun-traffic-manager.krun-system.svc:8080"
+	defaultProbePort      = 8082
+	injectedLabelKey      = "krun.ftechmax.net/traffic-agent-injected"
+	injectedLabelValue    = "true"
+	// originalProbesAnnotation stores the pre-rewrite probe specs so
 	// Remove/Cleanup can restore them when the sidecar is taken out.
-	OriginalProbesAnnotation = "krun.ftechmax.net/original-probes"
+	originalProbesAnnotation = "krun.ftechmax.net/original-probes"
 )
 
 var ErrWorkloadNotFound = errors.New("target workload not found")
@@ -39,22 +38,7 @@ type Injector interface {
 	Cleanup(ctx context.Context) error
 }
 
-type NoopInjector struct{}
-
-func (NoopInjector) Inject(context.Context, contracts.DebugSession) error {
-	return nil
-}
-
-func (NoopInjector) Remove(context.Context, contracts.DebugSession) error {
-	return nil
-}
-
-func (NoopInjector) Cleanup(context.Context) error {
-	return nil
-}
-
 type Options struct {
-	ContainerName   string
 	Image           string
 	ImagePullPolicy string
 	ManagerAddress  string
@@ -74,6 +58,12 @@ const (
 	workloadKindDaemonSet   workloadKind = "daemonset"
 )
 
+var workloadKinds = []workloadKind{
+	workloadKindDeployment,
+	workloadKindStatefulSet,
+	workloadKindDaemonSet,
+}
+
 type workloadTarget struct {
 	kind     workloadKind
 	object   metav1.Object
@@ -89,79 +79,41 @@ func NewWorkloadInjector(client kubernetes.Interface, options Options) *Workload
 }
 
 func (i *WorkloadInjector) Inject(ctx context.Context, session contracts.DebugSession) error {
-	namespace, workload, err := resolveTarget(session)
-	if err != nil {
-		return err
-	}
+	namespace, workload := session.Namespace, session.ServiceName
 
 	desiredContainer := i.buildContainer(session)
-	return i.mutateWorkload(ctx, namespace, workload, i.findWorkloadTarget, "with traffic-agent sidecar", func(target *workloadTarget) bool {
-		changed := false
-
-		updated := append([]corev1.Container(nil), target.template.Spec.Containers...)
-		index := findContainerIndex(updated, i.options.ContainerName)
-		if index >= 0 {
-			if !reflect.DeepEqual(updated[index], desiredContainer) {
-				updated[index] = desiredContainer
-				target.template.Spec.Containers = updated
-				changed = true
-			}
+	return i.mutateWorkload(ctx, namespace, workload, "", "with traffic-agent sidecar", func(target *workloadTarget) bool {
+		containers := target.template.Spec.Containers
+		index := slices.IndexFunc(containers, func(container corev1.Container) bool {
+			return container.Name == contracts.AgentContainerName
+		})
+		if index < 0 {
+			target.template.Spec.Containers = append(containers, desiredContainer)
 		} else {
-			target.template.Spec.Containers = append(updated, desiredContainer)
-			changed = true
+			containers[index] = desiredContainer
 		}
 
-		if ensureInjectedLabel(target.object) {
-			changed = true
+		labels := target.object.GetLabels()
+		if labels == nil {
+			labels = map[string]string{}
 		}
+		labels[injectedLabelKey] = injectedLabelValue
+		target.object.SetLabels(labels)
 
-		if i.rewriteProbes(target, session.ServicePort) {
-			changed = true
-		}
-
-		return changed
+		i.rewriteProbes(target, session.ServicePort)
+		return true // Each enable supplies a new session ID and token.
 	})
 }
 
 func (i *WorkloadInjector) Remove(ctx context.Context, session contracts.DebugSession) error {
-	namespace, workload, err := resolveTarget(session)
-	if err != nil {
-		return err
-	}
+	namespace, workload := session.Namespace, session.ServiceName
 
-	return i.mutateWorkload(ctx, namespace, workload, i.findWorkloadTarget, "removing traffic-agent sidecar", func(target *workloadTarget) bool {
-		filtered := make([]corev1.Container, 0, len(target.template.Spec.Containers))
-		removed := false
-		for _, container := range target.template.Spec.Containers {
-			if container.Name == i.options.ContainerName {
-				removed = true
-				continue
-			}
-			filtered = append(filtered, container)
-		}
-		changed := false
-		if removed {
-			target.template.Spec.Containers = filtered
-			changed = true
-		}
-		if removeInjectedLabel(target.object) {
-			changed = true
-		}
-		if restoreProbes(target) {
-			changed = true
-		}
-		return changed
-	})
+	return i.mutateWorkload(ctx, namespace, workload, "", "removing traffic-agent sidecar", i.removeInjectedSidecar)
 }
 
 func (i *WorkloadInjector) Cleanup(ctx context.Context) error {
-	kinds := []workloadKind{
-		workloadKindDeployment,
-		workloadKindStatefulSet,
-		workloadKindDaemonSet,
-	}
 	var errs []error
-	for _, kind := range kinds {
+	for _, kind := range workloadKinds {
 		if err := i.cleanupLabeledByKind(ctx, kind); err != nil {
 			errs = append(errs, err)
 		}
@@ -170,25 +122,37 @@ func (i *WorkloadInjector) Cleanup(ctx context.Context) error {
 }
 
 func (i *WorkloadInjector) cleanupLabeledByKind(ctx context.Context, kind workloadKind) error {
-	targets, err := i.listLabeledWorkloadsByKind(ctx, kind)
-	if err != nil {
-		return err
+	options := metav1.ListOptions{LabelSelector: injectedLabelKey + "=" + injectedLabelValue}
+	var objects []metav1.Object
+	switch kind {
+	case workloadKindDeployment:
+		list, err := i.client.AppsV1().Deployments(metav1.NamespaceAll).List(ctx, options)
+		if err != nil {
+			return err
+		}
+		for index := range list.Items {
+			objects = append(objects, &list.Items[index])
+		}
+	case workloadKindStatefulSet:
+		list, err := i.client.AppsV1().StatefulSets(metav1.NamespaceAll).List(ctx, options)
+		if err != nil {
+			return err
+		}
+		for index := range list.Items {
+			objects = append(objects, &list.Items[index])
+		}
+	case workloadKindDaemonSet:
+		list, err := i.client.AppsV1().DaemonSets(metav1.NamespaceAll).List(ctx, options)
+		if err != nil {
+			return err
+		}
+		for index := range list.Items {
+			objects = append(objects, &list.Items[index])
+		}
 	}
-
 	var errs []error
-	for _, target := range targets {
-		err := i.mutateWorkload(
-			ctx,
-			target.namespace,
-			target.workload,
-			func(ctx context.Context, namespace string, workload string) (*workloadTarget, error) {
-				return i.findWorkloadTargetByKind(ctx, kind, namespace, workload)
-			},
-			"removing traffic-agent sidecar during startup cleanup",
-			func(target *workloadTarget) bool {
-				return i.removeInjectedSidecarAndAnnotation(target)
-			},
-		)
+	for _, object := range objects {
+		err := i.mutateWorkload(ctx, object.GetNamespace(), object.GetName(), kind, "during startup cleanup", i.removeInjectedSidecar)
 		if err != nil && !errors.Is(err, ErrWorkloadNotFound) {
 			errs = append(errs, err)
 		}
@@ -196,22 +160,14 @@ func (i *WorkloadInjector) cleanupLabeledByKind(ctx context.Context, kind worklo
 	return errors.Join(errs...)
 }
 
-func (i *WorkloadInjector) removeInjectedSidecarAndAnnotation(target *workloadTarget) bool {
-	filtered := make([]corev1.Container, 0, len(target.template.Spec.Containers))
-	removed := false
-	for _, container := range target.template.Spec.Containers {
-		if container.Name == i.options.ContainerName {
-			removed = true
-			continue
-		}
-		filtered = append(filtered, container)
-	}
-
-	changed := false
-	if removed {
-		target.template.Spec.Containers = filtered
-		changed = true
-	}
+// removeInjectedSidecar drops the agent container, the injected label and the
+// probe rewrites, reporting whether anything changed.
+func (i *WorkloadInjector) removeInjectedSidecar(target *workloadTarget) bool {
+	containers := target.template.Spec.Containers
+	target.template.Spec.Containers = slices.DeleteFunc(containers, func(container corev1.Container) bool {
+		return container.Name == contracts.AgentContainerName
+	})
+	changed := len(containers) != len(target.template.Spec.Containers)
 	if removeInjectedLabel(target.object) {
 		changed = true
 	}
@@ -221,61 +177,16 @@ func (i *WorkloadInjector) removeInjectedSidecarAndAnnotation(target *workloadTa
 	return changed
 }
 
-type workloadIdentifier struct {
-	namespace string
-	workload  string
-}
-
-func (i *WorkloadInjector) listLabeledWorkloadsByKind(ctx context.Context, kind workloadKind) ([]workloadIdentifier, error) {
-	opts := metav1.ListOptions{LabelSelector: InjectedLabelKey + "=" + injectedLabelValue}
-	switch kind {
-	case workloadKindDeployment:
-		list, err := i.client.AppsV1().Deployments(metav1.NamespaceAll).List(ctx, opts)
-		if err != nil {
-			return nil, fmt.Errorf("list %ss for startup cleanup: %w", kind, err)
-		}
-		workloads := make([]workloadIdentifier, 0, len(list.Items))
-		for _, item := range list.Items {
-			workloads = append(workloads, workloadIdentifier{namespace: item.Namespace, workload: item.Name})
-		}
-		return workloads, nil
-	case workloadKindStatefulSet:
-		list, err := i.client.AppsV1().StatefulSets(metav1.NamespaceAll).List(ctx, opts)
-		if err != nil {
-			return nil, fmt.Errorf("list %ss for startup cleanup: %w", kind, err)
-		}
-		workloads := make([]workloadIdentifier, 0, len(list.Items))
-		for _, item := range list.Items {
-			workloads = append(workloads, workloadIdentifier{namespace: item.Namespace, workload: item.Name})
-		}
-		return workloads, nil
-	case workloadKindDaemonSet:
-		list, err := i.client.AppsV1().DaemonSets(metav1.NamespaceAll).List(ctx, opts)
-		if err != nil {
-			return nil, fmt.Errorf("list %ss for startup cleanup: %w", kind, err)
-		}
-		workloads := make([]workloadIdentifier, 0, len(list.Items))
-		for _, item := range list.Items {
-			workloads = append(workloads, workloadIdentifier{namespace: item.Namespace, workload: item.Name})
-		}
-		return workloads, nil
-	default:
-		return nil, fmt.Errorf("unsupported workload kind: %s", kind)
-	}
-}
-
-type workloadFinder func(ctx context.Context, namespace string, workload string) (*workloadTarget, error)
-
 func (i *WorkloadInjector) mutateWorkload(
 	ctx context.Context,
 	namespace string,
 	workload string,
-	findTarget workloadFinder,
+	kind workloadKind,
 	updateAction string,
 	mutate func(target *workloadTarget) bool,
 ) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		target, err := findTarget(ctx, namespace, workload)
+		target, err := i.findWorkloadTarget(ctx, kind, namespace, workload)
 		if err != nil {
 			return err
 		}
@@ -295,101 +206,71 @@ func (i *WorkloadInjector) mutateWorkload(
 	})
 }
 
-func (i *WorkloadInjector) findWorkloadTarget(ctx context.Context, namespace string, workload string) (*workloadTarget, error) {
-	kinds := []workloadKind{
-		workloadKindDeployment,
-		workloadKindStatefulSet,
-		workloadKindDaemonSet,
+func (i *WorkloadInjector) findWorkloadTarget(ctx context.Context, kind workloadKind, namespace, name string) (*workloadTarget, error) {
+	// Enable/disable search in order; startup cleanup already knows the kind.
+	kinds := workloadKinds
+	if kind != "" {
+		kinds = []workloadKind{kind}
 	}
 	for _, kind := range kinds {
-		target, err := i.findWorkloadTargetByKind(ctx, kind, namespace, workload)
+		var target *workloadTarget
+		var err error
+		switch kind {
+		case workloadKindDeployment:
+			api := i.client.AppsV1().Deployments(namespace)
+			var object *appsv1.Deployment
+			object, err = api.Get(ctx, name, metav1.GetOptions{})
+			if err == nil {
+				target = &workloadTarget{kind: kind, object: object, template: &object.Spec.Template,
+					update: func(ctx context.Context) error { _, err := api.Update(ctx, object, metav1.UpdateOptions{}); return err },
+				}
+			}
+		case workloadKindStatefulSet:
+			api := i.client.AppsV1().StatefulSets(namespace)
+			var object *appsv1.StatefulSet
+			object, err = api.Get(ctx, name, metav1.GetOptions{})
+			if err == nil {
+				target = &workloadTarget{kind: kind, object: object, template: &object.Spec.Template,
+					update: func(ctx context.Context) error { _, err := api.Update(ctx, object, metav1.UpdateOptions{}); return err },
+				}
+			}
+		case workloadKindDaemonSet:
+			api := i.client.AppsV1().DaemonSets(namespace)
+			var object *appsv1.DaemonSet
+			object, err = api.Get(ctx, name, metav1.GetOptions{})
+			if err == nil {
+				target = &workloadTarget{kind: kind, object: object, template: &object.Spec.Template,
+					update: func(ctx context.Context) error { _, err := api.Update(ctx, object, metav1.UpdateOptions{}); return err },
+				}
+			}
+		}
 		if err == nil {
 			return target, nil
 		}
-		if !errors.Is(err, ErrWorkloadNotFound) {
-			return nil, err
+		if !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("get %s %s/%s: %w", kind, namespace, name, err)
 		}
 	}
-	return nil, fmt.Errorf("%w: %s/%s", ErrWorkloadNotFound, namespace, workload)
-}
-
-func (i *WorkloadInjector) findWorkloadTargetByKind(ctx context.Context, kind workloadKind, namespace string, workload string) (*workloadTarget, error) {
-	switch kind {
-	case workloadKindDeployment:
-		deployment, err := i.client.AppsV1().Deployments(namespace).Get(ctx, workload, metav1.GetOptions{})
-		if err == nil {
-			updated := deployment.DeepCopy()
-			return &workloadTarget{
-				kind:     workloadKindDeployment,
-				object:   updated,
-				template: &updated.Spec.Template,
-				update: func(ctx context.Context) error {
-					_, err := i.client.AppsV1().Deployments(namespace).Update(ctx, updated, metav1.UpdateOptions{})
-					return err
-				},
-			}, nil
-		}
-		if apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("%w: %s %s/%s", ErrWorkloadNotFound, kind, namespace, workload)
-		}
-		return nil, fmt.Errorf("get %s %s/%s: %w", kind, namespace, workload, err)
-	case workloadKindStatefulSet:
-		statefulSet, err := i.client.AppsV1().StatefulSets(namespace).Get(ctx, workload, metav1.GetOptions{})
-		if err == nil {
-			updated := statefulSet.DeepCopy()
-			return &workloadTarget{
-				kind:     workloadKindStatefulSet,
-				object:   updated,
-				template: &updated.Spec.Template,
-				update: func(ctx context.Context) error {
-					_, err := i.client.AppsV1().StatefulSets(namespace).Update(ctx, updated, metav1.UpdateOptions{})
-					return err
-				},
-			}, nil
-		}
-		if apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("%w: %s %s/%s", ErrWorkloadNotFound, kind, namespace, workload)
-		}
-		return nil, fmt.Errorf("get %s %s/%s: %w", kind, namespace, workload, err)
-	case workloadKindDaemonSet:
-		daemonSet, err := i.client.AppsV1().DaemonSets(namespace).Get(ctx, workload, metav1.GetOptions{})
-		if err == nil {
-			updated := daemonSet.DeepCopy()
-			return &workloadTarget{
-				kind:     workloadKindDaemonSet,
-				object:   updated,
-				template: &updated.Spec.Template,
-				update: func(ctx context.Context) error {
-					_, err := i.client.AppsV1().DaemonSets(namespace).Update(ctx, updated, metav1.UpdateOptions{})
-					return err
-				},
-			}, nil
-		}
-		if apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("%w: %s %s/%s", ErrWorkloadNotFound, kind, namespace, workload)
-		}
-		return nil, fmt.Errorf("get %s %s/%s: %w", kind, namespace, workload, err)
-	default:
-		return nil, fmt.Errorf("unsupported workload kind: %s", kind)
-	}
+	return nil, fmt.Errorf("%w: %s/%s", ErrWorkloadNotFound, namespace, name)
 }
 
 func (i *WorkloadInjector) buildContainer(session contracts.DebugSession) corev1.Container {
 	return corev1.Container{
-		Name:            i.options.ContainerName,
+		Name:            contracts.AgentContainerName,
 		Image:           i.options.Image,
-		ImagePullPolicy: parsePullPolicy(i.options.ImagePullPolicy),
+		ImagePullPolicy: corev1.PullPolicy(i.options.ImagePullPolicy),
 		Env: []corev1.EnvVar{
 			{Name: "KRUN_SESSION_ID", Value: session.SessionID},
 			{Name: "KRUN_SESSION_TOKEN", Value: session.SessionToken},
 			{Name: "KRUN_MANAGER_ADDRESS", Value: i.options.ManagerAddress},
-			{Name: "KRUN_TARGET_NAMESPACE", Value: session.Namespace},
-			{Name: "KRUN_TARGET_WORKLOAD", Value: session.Workload},
 			{Name: "KRUN_TARGET_PORT", Value: strconv.Itoa(session.ServicePort)},
 			{Name: "KRUN_AGENT_PROBE_PORT", Value: strconv.Itoa(i.options.ProbePort)},
 		},
+		// iptables needs root. RunAsNonRoot is set explicitly so a pod-level
+		// runAsNonRoot: true doesn't make kubelet reject the container.
 		SecurityContext: &corev1.SecurityContext{
-			RunAsUser: new(int64(0)),
+			RunAsUser:    new(int64(0)),
+			RunAsNonRoot: new(false),
 			Capabilities: &corev1.Capabilities{
 				Add: []corev1.Capability{"NET_ADMIN"},
 			},
@@ -409,13 +290,12 @@ type savedProbes struct {
 // agent's probe server instead. Otherwise kubelet probes get redirected to
 // the developer's local app, and the pod goes NotReady the moment that app
 // is stopped or paused on a breakpoint.
-func (i *WorkloadInjector) rewriteProbes(target *workloadTarget, targetPort int) bool {
+func (i *WorkloadInjector) rewriteProbes(target *workloadTarget, targetPort int) {
 	saved := map[string]savedProbes{}
-	changed := false
 
 	for idx := range target.template.Spec.Containers {
 		container := &target.template.Spec.Containers[idx]
-		if container.Name == i.options.ContainerName {
+		if container.Name == contracts.AgentContainerName {
 			continue
 		}
 
@@ -434,39 +314,33 @@ func (i *WorkloadInjector) rewriteProbes(target *workloadTarget, targetPort int)
 				continue
 			}
 			*slot.original = (*slot.probe).DeepCopy()
-			rewritten := (*slot.probe).DeepCopy()
-			rewriteProbePort(rewritten, i.options.ProbePort)
-			*slot.probe = rewritten
+			rewriteProbePort(*slot.probe, i.options.ProbePort)
 			rewrote = true
 		}
 		if rewrote {
 			saved[container.Name] = record
-			changed = true
 		}
 	}
 
-	if changed {
+	if len(saved) > 0 {
 		annotations := target.object.GetAnnotations()
 		// Keep an existing annotation: it holds the true originals from the
 		// first injection; a re-inject sees already-rewritten probes.
-		if _, exists := annotations[OriginalProbesAnnotation]; !exists {
-			data, err := json.Marshal(saved)
-			if err == nil {
-				if annotations == nil {
-					annotations = map[string]string{}
-				}
-				annotations[OriginalProbesAnnotation] = string(data)
-				target.object.SetAnnotations(annotations)
+		if _, exists := annotations[originalProbesAnnotation]; !exists {
+			data, _ := json.Marshal(saved)
+			if annotations == nil {
+				annotations = map[string]string{}
 			}
+			annotations[originalProbesAnnotation] = string(data)
+			target.object.SetAnnotations(annotations)
 		}
 	}
-	return changed
 }
 
 // restoreProbes puts the original probe specs back and drops the annotation.
 func restoreProbes(target *workloadTarget) bool {
 	annotations := target.object.GetAnnotations()
-	raw, ok := annotations[OriginalProbesAnnotation]
+	raw, ok := annotations[originalProbesAnnotation]
 	if !ok {
 		return false
 	}
@@ -491,12 +365,8 @@ func restoreProbes(target *workloadTarget) bool {
 		}
 	}
 
-	delete(annotations, OriginalProbesAnnotation)
-	if len(annotations) == 0 {
-		target.object.SetAnnotations(nil)
-	} else {
-		target.object.SetAnnotations(annotations)
-	}
+	delete(annotations, originalProbesAnnotation)
+	target.object.SetAnnotations(annotations)
 	return true
 }
 
@@ -529,101 +399,40 @@ func probeTargetsPort(probe *corev1.Probe, container corev1.Container, targetPor
 
 func rewriteProbePort(probe *corev1.Probe, probePort int) {
 	if probe.HTTPGet != nil {
-		probe.HTTPGet.Port = intstr.FromInt32(int32(probePort))
+		probe.HTTPGet.Port = intstr.FromInt(probePort)
 	}
 	if probe.TCPSocket != nil {
-		probe.TCPSocket.Port = intstr.FromInt32(int32(probePort))
+		probe.TCPSocket.Port = intstr.FromInt(probePort)
 	}
-}
-
-func resolveTarget(session contracts.DebugSession) (string, string, error) {
-	namespace := strings.TrimSpace(session.Namespace)
-	if namespace == "" {
-		namespace = "default"
-	}
-	workload := strings.TrimSpace(session.Workload)
-	if workload == "" {
-		workload = strings.TrimSpace(session.ServiceName)
-	}
-	if workload == "" {
-		return "", "", errors.New("target workload is required")
-	}
-	return namespace, workload, nil
-}
-
-func findContainerIndex(containers []corev1.Container, name string) int {
-	for idx, container := range containers {
-		if container.Name == name {
-			return idx
-		}
-	}
-	return -1
 }
 
 func normalizeOptions(options Options) Options {
-	options.ContainerName = strings.TrimSpace(options.ContainerName)
-	if options.ContainerName == "" {
-		options.ContainerName = DefaultContainerName
-	}
-
 	options.Image = strings.TrimSpace(options.Image)
 	if options.Image == "" {
-		options.Image = DefaultImage
+		options.Image = defaultImage
 	}
 
 	options.ImagePullPolicy = strings.TrimSpace(options.ImagePullPolicy)
 	if options.ImagePullPolicy == "" {
-		options.ImagePullPolicy = DefaultImagePullPolicy
+		options.ImagePullPolicy = string(corev1.PullIfNotPresent)
 	}
 
 	options.ManagerAddress = strings.TrimSpace(options.ManagerAddress)
 	if options.ManagerAddress == "" {
-		options.ManagerAddress = DefaultManagerAddress
+		options.ManagerAddress = defaultManagerAddress
 	}
 
 	if options.ProbePort < 1 || options.ProbePort > 65535 {
-		options.ProbePort = DefaultProbePort
+		options.ProbePort = defaultProbePort
 	}
 
 	return options
 }
 
-func ensureInjectedLabel(obj metav1.Object) bool {
-	labels := obj.GetLabels()
-	if labels == nil {
-		obj.SetLabels(map[string]string{InjectedLabelKey: injectedLabelValue})
-		return true
-	}
-	if labels[InjectedLabelKey] == injectedLabelValue {
-		return false
-	}
-	labels[InjectedLabelKey] = injectedLabelValue
-	obj.SetLabels(labels)
-	return true
-}
-
 func removeInjectedLabel(obj metav1.Object) bool {
 	labels := obj.GetLabels()
-	if len(labels) == 0 {
-		return false
-	}
-	if _, found := labels[InjectedLabelKey]; !found {
-		return false
-	}
-	delete(labels, InjectedLabelKey)
-	if len(labels) == 0 {
-		obj.SetLabels(nil)
-		return true
-	}
+	_, found := labels[injectedLabelKey]
+	delete(labels, injectedLabelKey)
 	obj.SetLabels(labels)
-	return true
-}
-
-func parsePullPolicy(value string) corev1.PullPolicy {
-	switch corev1.PullPolicy(value) {
-	case corev1.PullAlways, corev1.PullNever, corev1.PullIfNotPresent:
-		return corev1.PullPolicy(value)
-	default:
-		return corev1.PullIfNotPresent
-	}
+	return found
 }

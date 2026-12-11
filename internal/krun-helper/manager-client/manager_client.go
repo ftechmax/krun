@@ -1,213 +1,115 @@
+// Package managerclient talks to the in-cluster traffic-manager's session
+// REST API. Requests go over the same port-forward the session stream uses, so
+// there is one path to the manager and one thing to diagnose when it breaks.
 package managerclient
 
 import (
-	"context"
+	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"strings"
+	"io"
+	"net/http"
 	"time"
 
+	"github.com/ftechmax/krun/internal/config"
 	"github.com/ftechmax/krun/internal/contracts"
-	"github.com/ftechmax/krun/internal/kube"
-	k8serrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 const (
-	defaultManagerNamespace   = "krun-system"
-	defaultManagerServiceName = "krun-traffic-manager"
-	defaultManagerServicePort = 8080
-	ManagerClientID           = "krun-helper"
-	managerRequestTimeout     = 10 * time.Second
+	ManagerNamespace   = "krun-system"
+	ManagerServiceName = "krun-traffic-manager"
+	ManagerServicePort = 8080
 
-	authSecretName = "krun-manager-auth"
-	authSecretKey  = "token"
-	// The manager's session REST endpoints require this shared-token header.
-	// A custom header is used because the API server consumes Authorization
-	// for its own authentication and does not forward it through the
-	// service proxy.
+	requestTimeout = 10 * time.Second
+
+	// The custom header avoids collision with Authorization handling by
+	// Kubernetes and HTTP intermediaries.
 	authTokenHeader = "X-Krun-Auth-Token"
 )
 
-type SessionAPI interface {
-	CreateSession(ctx contracts.DebugServiceContext) (contracts.DebugSession, error)
-	ListSessions() ([]contracts.DebugSession, error)
-	DeleteSession(sessionID string) error
+// Client reaches the manager at baseURL (the local end of the port-forward)
+// and authenticates with the install-time token supplied by the helper.
+type Client struct {
+	baseURL   string
+	authToken string
+	http      *http.Client
 }
 
-type NoopSessionClient struct{}
-
-func (NoopSessionClient) CreateSession(ctx contracts.DebugServiceContext) (contracts.DebugSession, error) {
-	serviceName := strings.TrimSpace(ctx.ServiceName)
-	return contracts.DebugSession{
-		SessionID:   "noop/" + serviceName,
-		ServiceName: serviceName,
-	}, nil
-}
-
-func (NoopSessionClient) DeleteSession(_ string) error {
-	return nil
-}
-
-func (NoopSessionClient) ListSessions() ([]contracts.DebugSession, error) {
-	return nil, nil
-}
-
-type kubeManagerSessionClient struct {
-	client *kube.Client
-}
-
-func NewSessionClient(kubeConfigPath string) (SessionAPI, error) {
-	client, err := kube.NewClient(kubeConfigPath)
-	if err != nil {
-		return nil, err
+func NewSessionClient(baseURL string, authToken string) *Client {
+	return &Client{
+		baseURL:   baseURL,
+		authToken: authToken,
+		http:      &http.Client{Timeout: requestTimeout},
 	}
-	return &kubeManagerSessionClient{
-		client: client,
-	}, nil
 }
 
-func (c *kubeManagerSessionClient) CreateSession(ctx contracts.DebugServiceContext) (contracts.DebugSession, error) {
-	serviceName := strings.TrimSpace(ctx.ServiceName)
-	if serviceName == "" {
-		return contracts.DebugSession{}, errors.New("create manager session: service_name is required")
-	}
-	if ctx.ContainerPort <= 0 {
-		return contracts.DebugSession{}, errors.New("create manager session: service_port must be greater than 0")
-	}
-	if ctx.InterceptPort <= 0 {
-		return contracts.DebugSession{}, errors.New("create manager session: local_port must be greater than 0")
-	}
-
+func (c *Client) CreateSession(serviceContext config.Service) (contracts.DebugSession, error) {
 	request := contracts.CreateDebugSessionRequest{
-		Namespace:   NormalizeNamespace(ctx.Namespace),
-		ServiceName: serviceName,
-		Workload:    serviceName,
-		ServicePort: ctx.ContainerPort,
-		LocalPort:   ctx.InterceptPort,
-		ClientID:    ManagerClientID,
+		Namespace:   serviceContext.Namespace,
+		ServiceName: serviceContext.Name,
+		ServicePort: serviceContext.ContainerPort,
 	}
 
-	body, err := json.Marshal(request)
-	if err != nil {
-		return contracts.DebugSession{}, fmt.Errorf("marshal manager create request: %w", err)
-	}
-
-	requestCtx, cancel := context.WithTimeout(context.Background(), managerRequestTimeout)
-	defer cancel()
-
-	authToken, err := c.fetchAuthToken(requestCtx)
-	if err != nil {
-		return contracts.DebugSession{}, err
-	}
-
-	responseBody, err := c.client.Clientset.CoreV1().RESTClient().Post().
-		Namespace(defaultManagerNamespace).
-		Resource("services").
-		Name(c.serviceProxyName()).
-		SubResource("proxy").
-		Suffix("v1", "sessions").
-		SetHeader(authTokenHeader, authToken).
-		Body(body).
-		Do(requestCtx).
-		Raw()
-	if err != nil {
-		return contracts.DebugSession{}, fmt.Errorf("create manager session: %w", err)
-	}
-
-	var session contracts.DebugSession
-	if err := json.Unmarshal(responseBody, &session); err != nil {
-		return contracts.DebugSession{}, fmt.Errorf("decode manager create response: %w", err)
-	}
-	if strings.TrimSpace(session.SessionID) == "" {
-		return contracts.DebugSession{}, fmt.Errorf("create manager session: empty session id")
-	}
-
-	return session, nil
+	return do[contracts.DebugSession](c, http.MethodPost, "/v1/sessions", request)
 }
 
-func (c *kubeManagerSessionClient) DeleteSession(sessionID string) error {
-	trimmedSessionID := strings.TrimSpace(sessionID)
-	if trimmedSessionID == "" {
-		return nil
-	}
-
-	requestCtx, cancel := context.WithTimeout(context.Background(), managerRequestTimeout)
-	defer cancel()
-
-	authToken, err := c.fetchAuthToken(requestCtx)
-	if err != nil {
-		return err
-	}
-
-	err = c.client.Clientset.CoreV1().RESTClient().Delete().
-		Namespace(defaultManagerNamespace).
-		Resource("services").
-		Name(c.serviceProxyName()).
-		SubResource("proxy").
-		Suffix("v1", "sessions", trimmedSessionID).
-		SetHeader(authTokenHeader, authToken).
-		Do(requestCtx).
-		Error()
-	if err == nil || k8serrors.IsNotFound(err) {
-		return nil
-	}
-	return fmt.Errorf("delete manager session %q: %w", trimmedSessionID, err)
+func (c *Client) DeleteSession(sessionID string) error {
+	_, err := do[struct{}](c, http.MethodDelete, "/v1/sessions/"+sessionID, nil)
+	return err
 }
 
-func (c *kubeManagerSessionClient) ListSessions() ([]contracts.DebugSession, error) {
-	requestCtx, cancel := context.WithTimeout(context.Background(), managerRequestTimeout)
-	defer cancel()
-
-	authToken, err := c.fetchAuthToken(requestCtx)
-	if err != nil {
-		return nil, err
-	}
-
-	responseBody, err := c.client.Clientset.CoreV1().RESTClient().Get().
-		Namespace(defaultManagerNamespace).
-		Resource("services").
-		Name(c.serviceProxyName()).
-		SubResource("proxy").
-		Suffix("v1", "sessions").
-		SetHeader(authTokenHeader, authToken).
-		Do(requestCtx).
-		Raw()
-	if err != nil {
-		return nil, fmt.Errorf("list manager sessions: %w", err)
-	}
-
-	var response contracts.ListDebugSessionsResponse
-	if err := json.Unmarshal(responseBody, &response); err != nil {
-		return nil, fmt.Errorf("decode manager sessions response: %w", err)
-	}
-	return response.Sessions, nil
+func (c *Client) Health() (string, error) {
+	health, err := do[struct {
+		Version string `json:"version"`
+	}](c, http.MethodGet, "/healthz", nil)
+	return health.Version, err
 }
 
-// fetchAuthToken reads the shared manager token from its Secret on every
-// call so a reinstalled runtime (new token) never leaves the helper with a
-// stale cached value.
-func (c *kubeManagerSessionClient) fetchAuthToken(ctx context.Context) (string, error) {
-	secret, err := c.client.Clientset.CoreV1().Secrets(defaultManagerNamespace).Get(ctx, authSecretName, metav1.GetOptions{})
+func do[T any](c *Client, method string, path string, payload any) (T, error) {
+	var result T
+
+	var body io.Reader
+	if payload != nil {
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return result, fmt.Errorf("marshal request: %w", err)
+		}
+		body = bytes.NewReader(encoded)
+	}
+
+	request, err := http.NewRequest(method, c.baseURL+path, body)
 	if err != nil {
-		return "", fmt.Errorf("read manager auth secret: %w", err)
+		return result, err
 	}
-	token := strings.TrimSpace(string(secret.Data[authSecretKey]))
-	if token == "" {
-		return "", errors.New("manager auth secret has no token")
+	if payload != nil {
+		request.Header.Set("Content-Type", "application/json")
 	}
-	return token, nil
-}
 
-func (c *kubeManagerSessionClient) serviceProxyName() string {
-	return fmt.Sprintf("http:%s:%d", defaultManagerServiceName, defaultManagerServicePort)
-}
-
-func NormalizeNamespace(namespace string) string {
-	trimmed := strings.TrimSpace(namespace)
-	if trimmed == "" {
-		return "default"
+	if path != "/healthz" {
+		request.Header.Set(authTokenHeader, c.authToken)
 	}
-	return trimmed
+
+	response, err := c.http.Do(request)
+	if err != nil {
+		return result, err
+	}
+	defer func() { _ = response.Body.Close() }()
+
+	// A missing session is already deleted; successful deletes have no body.
+	if response.StatusCode == http.StatusNoContent || (method == http.MethodDelete && response.StatusCode == http.StatusNotFound) {
+		return result, nil
+	}
+	if response.StatusCode >= 400 {
+		var failure struct {
+			Message string `json:"message"`
+		}
+		if err := json.NewDecoder(response.Body).Decode(&failure); err != nil {
+			return result, fmt.Errorf("manager responded %s", response.Status)
+		}
+		return result, fmt.Errorf("manager responded %d: %s", response.StatusCode, failure.Message)
+	}
+	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
+		return result, fmt.Errorf("decode response: %w", err)
+	}
+	return result, nil
 }

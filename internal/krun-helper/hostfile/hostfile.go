@@ -1,11 +1,13 @@
 package hostfile
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 
 	"github.com/ftechmax/krun/internal/contracts"
 )
@@ -15,9 +17,13 @@ const (
 	krunHostsBlockEnd   = "##### END KRUN #####"
 )
 
-var hostsFilePathResolver = defaultHostsFilePath
+var (
+	hostsFilePathResolver = defaultHostsFilePath
+	renameFile            = os.Rename
+)
 
-func Update(entries []contracts.HostsEntry) error {
+// Write replaces krun's block. The privileged IPC handler validates entries.
+func Write(entries []contracts.HostsEntry) error {
 	path, err := hostsFilePathResolver()
 	if err != nil {
 		return err
@@ -32,6 +38,9 @@ func Update(entries []contracts.HostsEntry) error {
 	withoutBlock := stripKrunBlock(string(content))
 
 	if len(entries) == 0 {
+		if withoutBlock == string(content) {
+			return nil
+		}
 		return writeHosts(path, withoutBlock)
 	}
 
@@ -48,25 +57,6 @@ func Update(entries []contracts.HostsEntry) error {
 	}
 
 	return writeHosts(path, result)
-}
-
-func Remove() error {
-	path, err := hostsFilePathResolver()
-	if err != nil {
-		return err
-	}
-
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("failed to read hosts file: %w", err)
-	}
-
-	withoutBlock := stripKrunBlock(string(content))
-	if withoutBlock == string(content) {
-		return nil
-	}
-
-	return writeHosts(path, withoutBlock)
 }
 
 func defaultHostsFilePath() (string, error) {
@@ -92,28 +82,29 @@ func writeHosts(path string, content string) error {
 	if err != nil {
 		return fmt.Errorf("failed to create temp hosts file: %w", err)
 	}
+	defer func() { _ = tempFile.Close() }()
 	tempName := tempFile.Name()
-	defer os.Remove(tempName)
+	defer func() { _ = os.Remove(tempName) }()
 
 	if _, err := tempFile.WriteString(content); err != nil {
-		tempFile.Close()
 		return fmt.Errorf("failed to write temp hosts file: %w", err)
 	}
 	if err := tempFile.Chmod(perm); err != nil {
-		tempFile.Close()
 		return fmt.Errorf("failed to set temp hosts file permissions: %w", err)
 	}
 	if err := tempFile.Close(); err != nil {
 		return fmt.Errorf("failed to close temp hosts file: %w", err)
 	}
 
-	if err := os.Rename(tempName, path); err != nil {
-		if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
-			return fmt.Errorf("failed to replace hosts file: %w", err)
-		}
-		if retryErr := os.Rename(tempName, path); retryErr != nil {
-			return fmt.Errorf("failed to replace hosts file: %w", retryErr)
-		}
+	err = renameFile(tempName, path)
+	if errors.Is(err, syscall.EBUSY) {
+		// Containers bind-mount /etc/hosts, and a mount point cannot be
+		// replaced by rename. Writing in place is not atomic, so it is only
+		// the fallback.
+		err = os.WriteFile(path, []byte(content), perm)
+	}
+	if err != nil {
+		return fmt.Errorf("replace hosts file: %w", err)
 	}
 
 	return nil
@@ -156,9 +147,6 @@ func buildKrunBlock(entries []contracts.HostsEntry, newline string) string {
 	for _, entry := range entries {
 		hostname := strings.TrimSpace(entry.Hostname)
 		ip := strings.TrimSpace(entry.IP)
-		if hostname == "" || ip == "" {
-			continue
-		}
 		builder.WriteString(ip)
 		builder.WriteString("\t")
 		builder.WriteString(hostname)
@@ -174,4 +162,19 @@ func detectNewline(content string) string {
 		return "\r\n"
 	}
 	return "\n"
+}
+
+// HasBlock reports whether the machine's hosts file still carries krun's
+// block. Reading needs no privilege, so the CLI can use it to spot a block
+// left behind by a helper that died before its session was disabled.
+func HasBlock() (bool, error) {
+	path, err := hostsFilePathResolver()
+	if err != nil {
+		return false, err
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return false, fmt.Errorf("failed to read hosts file: %w", err)
+	}
+	return strings.Contains(string(content), krunHostsBlockStart), nil
 }

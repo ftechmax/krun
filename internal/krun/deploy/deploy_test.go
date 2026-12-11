@@ -2,8 +2,11 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -18,6 +21,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	kubefake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 var (
@@ -27,99 +32,25 @@ var (
 
 	configMapGVR = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
 	deployGVR    = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
-	stsGVR       = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "statefulsets"}
 )
 
-func TestResolveOverlayPathsDefault(t *testing.T) {
+func TestResolveOverlayPath(t *testing.T) {
 	root := t.TempDir()
-	overlay := filepath.Join(root, "apps", "awesome-api", "k8s", "overlays", "local")
-	mkdirAll(t, overlay)
-
-	config := cfg.Config{
-		KrunConfig: cfg.KrunConfig{
-			KrunSourceConfig: cfg.KrunSourceConfig{Path: root},
-		},
-		ProjectPaths: map[string]string{
-			"awesome-api": "apps/awesome-api",
-		},
+	for _, overlay := range []string{"local", "development", "production", "staging", "preview-123"} {
+		config := cfg.Config{KrunConfig: cfg.KrunConfig{KrunSourceConfig: cfg.KrunSourceConfig{Path: root}}, Projects: map[string]cfg.Project{"api": {Path: "apps/api", OverlaysDir: "k8s/overlays/"}}, Overlay: overlay}
+		got, err := resolveOverlayPath(config, "api")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := filepath.Join(root, "apps", "api", "k8s", "overlays", overlay)
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
 	}
-
-	paths, err := resolveOverlayPaths(config, "awesome-api")
-	if err != nil {
-		t.Fatalf("resolveOverlayPaths returned error: %v", err)
-	}
-	if len(paths) != 1 {
-		t.Fatalf("expected 1 overlay path, got %d", len(paths))
-	}
-	if paths[0] != overlay {
-		t.Fatalf("unexpected overlay path: got %q want %q", paths[0], overlay)
-	}
-}
-
-func TestResolveOverlayPathsCloudEdge(t *testing.T) {
-	root := t.TempDir()
-	cloudOverlay := filepath.Join(root, "svc", "k8s", "cloud", "overlays", "local")
-	edgeOverlay := filepath.Join(root, "svc", "k8s", "edge", "overlays", "local")
-	mkdirAll(t, cloudOverlay)
-	mkdirAll(t, edgeOverlay)
-
-	config := cfg.Config{
-		KrunConfig: cfg.KrunConfig{
-			KrunSourceConfig: cfg.KrunSourceConfig{Path: root},
-		},
-	}
-
-	paths, err := resolveOverlayPaths(config, "svc")
-	if err != nil {
-		t.Fatalf("resolveOverlayPaths returned error: %v", err)
-	}
-	if len(paths) != 2 {
-		t.Fatalf("expected 2 overlay paths, got %d", len(paths))
-	}
-	if paths[0] != cloudOverlay || paths[1] != edgeOverlay {
-		t.Fatalf("unexpected overlay paths: %#v", paths)
-	}
-}
-
-func TestResolveOverlayPathsK8sRoot(t *testing.T) {
-	root := t.TempDir()
-	k8sDir := filepath.Join(root, "svc", "k8s")
-	mkdirAll(t, k8sDir)
-	writeFile(t, filepath.Join(k8sDir, "kustomization.yaml"), `
-apiVersion: kustomize.config.k8s.io/v1beta1
-kind: Kustomization
-resources: []
-`)
-
-	config := cfg.Config{
-		KrunConfig: cfg.KrunConfig{
-			KrunSourceConfig: cfg.KrunSourceConfig{Path: root},
-		},
-	}
-
-	paths, err := resolveOverlayPaths(config, "svc")
-	if err != nil {
-		t.Fatalf("resolveOverlayPaths returned error: %v", err)
-	}
-	if len(paths) != 1 {
-		t.Fatalf("expected 1 overlay path, got %d", len(paths))
-	}
-	if paths[0] != k8sDir {
-		t.Fatalf("unexpected overlay path: got %q want %q", paths[0], k8sDir)
-	}
-}
-
-func TestResolveOverlayPathsMissingOverlay(t *testing.T) {
-	root := t.TempDir()
-	config := cfg.Config{
-		KrunConfig: cfg.KrunConfig{
-			KrunSourceConfig: cfg.KrunSourceConfig{Path: root},
-		},
-	}
-
-	_, err := resolveOverlayPaths(config, "missing")
-	if err == nil {
-		t.Fatalf("expected error for missing overlay, got nil")
+	for _, overlay := range []string{"", " ", ".", "..", "../production", `/production`, `..\production`, `C:\overlays\production`, "nested/staging"} {
+		if _, err := resolveOverlayPath(cfg.Config{Overlay: overlay}, "api"); err == nil {
+			t.Errorf("expected invalid overlay %q to fail", overlay)
+		}
 	}
 }
 
@@ -151,6 +82,88 @@ metadata:
 	}
 	if objs[0].GetKind() != "ConfigMap" || objs[1].GetKind() != "Deployment" {
 		t.Fatalf("unexpected kinds: %s, %s", objs[0].GetKind(), objs[1].GetKind())
+	}
+}
+
+func TestHandleConfiguredOverlay(t *testing.T) {
+	for _, overlaysDir := range []string{"", "deploy/overlays", t.TempDir()} {
+		for _, mode := range []string{"deploy", "delete"} {
+			t.Run(overlaysDir+"/"+mode, func(t *testing.T) {
+				root := t.TempDir()
+				projectDir := filepath.Join(root, "apps", "api")
+				mkdirAll(t, projectDir)
+				dir := overlaysDir
+				if dir == "" {
+					dir = "k8s/overlays/"
+				}
+				if !filepath.IsAbs(dir) {
+					dir = filepath.Join(projectDir, dir)
+				}
+				overlay := filepath.Join(dir, "staging")
+				mkdirAll(t, overlay)
+				projectJSON, err := json.Marshal(map[string]any{
+					"overlays_dir": overlaysDir,
+					"services":     []cfg.Service{{Name: "api"}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, filepath.Join(projectDir, "krun.json"), string(projectJSON))
+				writeFile(t, filepath.Join(overlay, "kustomization.yaml"), `
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: staging
+configMapGenerator:
+  - name: app-config
+    literals:
+      - MODE=staging
+generatorOptions:
+  disableNameSuffixHash: true
+`)
+				_, projects, err := cfg.DiscoverServices(root, 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				config := cfg.Config{
+					KrunConfig: cfg.KrunConfig{KrunSourceConfig: cfg.KrunSourceConfig{Path: root}},
+					Projects:   projects,
+					Overlay:    "staging",
+				}
+				client := newFakeKubeClient(
+					seedConfigMap("local", "app-config", nil),
+					seedConfigMap("staging", "app-config", nil),
+				)
+				fake := client.DynamicClient.(*dynamicfake.FakeDynamicClient)
+				if mode == "deploy" {
+					fake.PrependReactor("patch", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+						patch := action.(k8stesting.PatchAction)
+						var obj unstructured.Unstructured
+						if err := json.Unmarshal(patch.GetPatch(), &obj); err != nil {
+							t.Fatal(err)
+						}
+						value, _, _ := unstructured.NestedString(obj.Object, "data", "MODE")
+						if patch.GetNamespace() != "staging" || patch.GetName() != "app-config" || value != "staging" {
+							t.Fatalf("applied unexpected overlay: %s", patch.GetPatch())
+						}
+						return true, &obj, nil
+					})
+				}
+				if _, err := handle(context.Background(), client, config, "api", mode == "delete", false); err != nil {
+					t.Fatal(err)
+				}
+				if len(fake.Actions()) != 1 || fake.Actions()[0].GetVerb() != map[string]string{"deploy": "patch", "delete": "delete"}[mode] {
+					t.Fatalf("unexpected actions: %+v", fake.Actions())
+				}
+				if mode == "delete" {
+					if _, err := client.DynamicClient.Resource(configMapGVR).Namespace("staging").Get(context.Background(), "app-config", metav1.GetOptions{}); !k8serrors.IsNotFound(err) {
+						t.Fatalf("selected overlay resource was not deleted: %v", err)
+					}
+				}
+				if _, err := client.DynamicClient.Resource(configMapGVR).Namespace("local").Get(context.Background(), "app-config", metav1.GetOptions{}); err != nil {
+					t.Fatalf("local overlay resource was affected: %v", err)
+				}
+			})
+		}
 	}
 }
 
@@ -227,6 +240,7 @@ metadata:
   name: awesome-api
   namespace: default
 spec:
+  replicas: 2
   selector:
     matchLabels:
       app: awesome-api
@@ -240,7 +254,7 @@ spec:
           image: registry:5000/awesome-api:latest
 `)
 
-	config := cfg.Config{
+	config := cfg.Config{Overlay: "local",
 		KrunConfig: cfg.KrunConfig{
 			LocalRegistry: "registry:5000",
 		},
@@ -274,6 +288,12 @@ spec:
 		t.Fatalf("expected rendered deployment object")
 	}
 
+	// Rendering must preserve Kubernetes integer types, including during deep copies.
+	deployment = deployment.DeepCopy()
+	replicas, found, err := unstructured.NestedInt64(deployment.Object, "spec", "replicas")
+	if err != nil || !found || replicas != 2 {
+		t.Fatalf("replicas = %d, found=%v, err=%v", replicas, found, err)
+	}
 	containers, found, err := unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "containers")
 	if err != nil || !found || len(containers) != 1 {
 		t.Fatalf("expected one container, err=%v found=%v len=%d", err, found, len(containers))
@@ -285,6 +305,119 @@ spec:
 	image, _ := container["image"].(string)
 	if image != "remote-registry:5001/awesome-api:latest" {
 		t.Fatalf("registry replacement not applied, image=%q", image)
+	}
+}
+
+func TestHandleDefaultDeployMakesNoNamespaceAPICalls(t *testing.T) {
+	root := t.TempDir()
+	overlay := filepath.Join(root, "app", "k8s", "overlays", "local")
+	mkdirAll(t, overlay)
+	writeFile(t, filepath.Join(overlay, "kustomization.yaml"), `
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - configmap.yaml
+`)
+	writeFile(t, filepath.Join(overlay, "configmap.yaml"), `
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+  namespace: application
+data:
+  MODE: local
+`)
+
+	client := newFakeKubeClient(seedConfigMap("application", "app-config", map[string]string{"MODE": "old"}))
+	client.DynamicClient.(*dynamicfake.FakeDynamicClient).PrependReactor("patch", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, newConfigMap("application", "app-config", map[string]string{"MODE": "local"}), nil
+	})
+	clientset := kubefake.NewSimpleClientset()
+	client.Clientset = clientset
+	config := cfg.Config{Overlay: "local", KrunConfig: cfg.KrunConfig{KrunSourceConfig: cfg.KrunSourceConfig{Path: root}}, Projects: map[string]cfg.Project{"app": {Path: "app", OverlaysDir: "k8s/overlays/"}}}
+
+	if _, err := handle(context.Background(), client, config, "app", false, false); err != nil {
+		t.Fatalf("handle default deploy: %v", err)
+	}
+	for _, action := range clientset.Actions() {
+		if action.GetResource().Resource == "namespaces" {
+			t.Fatalf("default deploy made Namespace API call: %s %s", action.GetVerb(), action.GetResource().Resource)
+		}
+	}
+}
+
+func TestEnsureNamespacesCreatesEachTargetOnce(t *testing.T) {
+	clientset := kubefake.NewSimpleClientset()
+	client := &kube.Client{Clientset: clientset}
+	objects := []*unstructured.Unstructured{
+		newConfigMap("zeta", "z", nil),
+		newConfigMap("alpha", "a", nil),
+		newConfigMap("zeta", "duplicate", nil),
+	}
+
+	if err := ensureNamespaces(context.Background(), client, objects); err != nil {
+		t.Fatalf("ensureNamespaces: %v", err)
+	}
+	var created []string
+	for _, action := range clientset.Actions() {
+		if action.GetVerb() != "create" || action.GetResource().Resource != "namespaces" {
+			continue
+		}
+		created = append(created, action.(k8stesting.CreateAction).GetObject().(*corev1.Namespace).Name)
+	}
+	if !slices.Equal(created, []string{"zeta", "alpha"}) {
+		t.Fatalf("created namespaces = %v, want [zeta alpha]", created)
+	}
+}
+
+func TestEnsureNamespacesIgnoresExistingAndManifestNamespaces(t *testing.T) {
+	clientset := kubefake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "existing"}})
+	client := &kube.Client{Clientset: clientset}
+	namespaceObject := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Namespace",
+		"metadata":   map[string]any{"name": "supplied"},
+	}}
+	objects := []*unstructured.Unstructured{
+		newConfigMap("existing", "one", nil),
+		namespaceObject,
+		newConfigMap("supplied", "two", nil),
+	}
+
+	if err := ensureNamespaces(context.Background(), client, objects); err != nil {
+		t.Fatalf("ensureNamespaces: %v", err)
+	}
+	for _, action := range clientset.Actions() {
+		if action.GetVerb() != "create" {
+			t.Fatalf("unexpected namespace preflight: %+v", action)
+		}
+		if action.(k8stesting.CreateAction).GetObject().(*corev1.Namespace).Name != "existing" {
+			t.Fatalf("manifest-supplied namespace was created: %+v", action)
+		}
+	}
+}
+
+func TestEnsureNamespacesIgnoresAlreadyExistsRace(t *testing.T) {
+	clientset := kubefake.NewSimpleClientset()
+	clientset.PrependReactor("create", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, k8serrors.NewAlreadyExists(schema.GroupResource{Resource: "namespaces"}, "racing")
+	})
+	client := &kube.Client{Clientset: clientset}
+
+	if err := ensureNamespaces(context.Background(), client, []*unstructured.Unstructured{newConfigMap("racing", "cfg", nil)}); err != nil {
+		t.Fatalf("ensureNamespaces: %v", err)
+	}
+}
+
+func TestEnsureNamespacesReturnsCreateError(t *testing.T) {
+	clientset := kubefake.NewSimpleClientset()
+	denied := k8serrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "locked", errors.New("denied"))
+	clientset.PrependReactor("create", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, denied
+	})
+	err := ensureNamespaces(context.Background(), &kube.Client{Clientset: clientset}, []*unstructured.Unstructured{newConfigMap("locked", "cfg", nil)})
+	if !errors.Is(err, denied) {
+		t.Fatalf("ensureNamespaces error = %v, want %v", err, denied)
 	}
 }
 
@@ -316,17 +449,18 @@ metadata:
   namespace: default
 `)
 
-	config := cfg.Config{
+	config := cfg.Config{Overlay: "local",
 		KrunConfig: cfg.KrunConfig{
 			KrunSourceConfig: cfg.KrunSourceConfig{Path: root},
 		},
+		Projects: map[string]cfg.Project{"awesome": {Path: "awesome", OverlaysDir: "k8s/overlays/"}},
 	}
 	client := newFakeKubeClient(
 		seedConfigMap("default", "app-config", map[string]string{"MODE": "local"}),
 		seedDeployment("default", "awesome-api", "registry:5000/awesome-api:latest"),
 	)
 
-	if _, err := handle(context.Background(), client, config, "awesome", true); err != nil {
+	if _, err := handle(context.Background(), client, config, "awesome", true, false); err != nil {
 		t.Fatalf("handle delete returned error: %v", err)
 	}
 	if _, err := client.DynamicClient.Resource(deployGVR).Namespace("default").Get(context.Background(), "awesome-api", metav1.GetOptions{}); !k8serrors.IsNotFound(err) {
@@ -393,6 +527,7 @@ func newFakeKubeClient(objects ...runtime.Object) *kube.Client {
 	mapper.Add(stsGVK, apimeta.RESTScopeNamespace)
 
 	return &kube.Client{
+		Clientset:     kubefake.NewSimpleClientset(),
 		DynamicClient: dynamicfake.NewSimpleDynamicClient(scheme, objects...),
 		Mapper:        mapper,
 	}

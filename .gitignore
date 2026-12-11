@@ -9,8 +9,9 @@
 *.dylib
 /krun
 /krun-helper
-!scripts/*.exe
-!scripts/*.dll
+/traffic-manager
+/traffic-agent
+krun-config.json
 
 # Test binary, built with `go test -c`
 *.test

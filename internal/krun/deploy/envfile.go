@@ -1,7 +1,6 @@
 package deploy
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -10,11 +9,11 @@ import (
 	"time"
 
 	cfg "github.com/ftechmax/krun/internal/config"
+	"github.com/ftechmax/krun/internal/contracts"
 	"github.com/ftechmax/krun/internal/kube"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/tools/remotecommand"
+	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 var excludedVars = map[string]bool{
@@ -33,173 +32,140 @@ var excludedVars = map[string]bool{
 	"DOTNET_SYSTEM_GLOBALIZATION_INVARIANT": true,
 }
 
-type envVar struct {
-	Key   string
-	Value string
-}
-
 func CreateEnvFile(service cfg.Service, config cfg.Config, containerName string) error {
-	dir, err := serviceDir(service, config)
-	if err != nil {
-		return err
-	}
+	dir := serviceDir(service, config)
 
 	namespace := service.Namespace
-	if strings.TrimSpace(namespace) == "" {
-		namespace = "default"
-	}
 
 	client, err := kube.NewClient(config.KubeConfig)
 	if err != nil {
 		return fmt.Errorf("create kube client: %w", err)
 	}
 
-	container := strings.TrimSpace(containerName)
-	if container == "" {
-		container = service.Name
-	}
-
-	podName, err := findRunningPod(context.Background(), client, namespace, service.Name)
+	pod, err := findRunningPod(context.Background(), client, namespace, service.Name)
 	if err != nil {
 		return err
 	}
 
-	envOutput, err := execEnv(context.Background(), client, namespace, podName, container)
+	container, err := selectContainer(pod, service, containerName)
 	if err != nil {
-		return fmt.Errorf("read environment from pod %s: %w", podName, err)
+		return err
 	}
 
-	vars := filterEnvVars(parseEnvVars(envOutput))
-	return writeDotEnv(dir, vars)
+	envOutput, err := execEnv(context.Background(), client, namespace, pod.Name, container)
+	if err != nil {
+		return fmt.Errorf("read environment from pod %s: %w", pod.Name, err)
+	}
+
+	return writeDotEnv(dir, filterEnvVars(envOutput))
 }
 
 func RemoveEnvFile(service cfg.Service, config cfg.Config) error {
-	dir, err := serviceDir(service, config)
-	if err != nil {
-		return err
-	}
-
-	if err := os.Remove(filepath.Join(dir, ".env")); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(filepath.Join(serviceDir(service, config), ".env")); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove .env file: %w", err)
 	}
 	return nil
 }
 
-func parseEnvVars(raw string) []envVar {
-	var vars []envVar
+// filterEnvVars keeps app settings as dotenv lines.
+func filterEnvVars(raw string) string {
+	var filtered strings.Builder
 	for line := range strings.SplitSeq(raw, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" {
+		key, value, ok := strings.Cut(line, "=")
+		if !ok || key == "" || excludedVars[key] {
 			continue
 		}
-		idx := strings.IndexByte(line, '=')
-		if idx <= 0 {
+		if strings.HasPrefix(key, "KUBERNETES_") || strings.HasPrefix(value, "tcp://") {
 			continue
 		}
-		vars = append(vars, envVar{Key: line[:idx], Value: line[idx+1:]})
+		if strings.HasSuffix(key, "_SERVICE_HOST") || strings.Contains(key, "_SERVICE_PORT") {
+			continue
+		}
+		if strings.Contains(key, "_PORT_") && strings.Contains(key, "_TCP") {
+			continue
+		}
+		filtered.WriteString(line)
+		filtered.WriteByte('\n')
 	}
-	return vars
+	return filtered.String()
 }
 
-func filterEnvVars(vars []envVar) []envVar {
-	var filtered []envVar
-	for _, v := range vars {
-		if excludedVars[v.Key] {
-			continue
-		}
-		if strings.HasPrefix(v.Key, "KUBERNETES_") {
-			continue
-		}
-		// Kubernetes service discovery: value is a tcp:// address
-		if strings.HasPrefix(v.Value, "tcp://") {
-			continue
-		}
-		// Kubernetes service discovery: *_SERVICE_HOST, *_SERVICE_PORT*
-		if strings.HasSuffix(v.Key, "_SERVICE_HOST") || strings.Contains(v.Key, "_SERVICE_PORT") {
-			continue
-		}
-		// Kubernetes service discovery: *_PORT_*_TCP* (e.g. SVC_PORT_8080_TCP_ADDR)
-		if strings.Contains(v.Key, "_PORT_") && strings.Contains(v.Key, "_TCP") {
-			continue
-		}
-		filtered = append(filtered, v)
+func writeDotEnv(dir, contents string) error {
+	path := filepath.Join(dir, ".env")
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
 	}
-	return filtered
+	defer func() { _ = file.Close() }()
+	if err := file.Chmod(0o600); err != nil {
+		return fmt.Errorf("set %s permissions: %w", path, err)
+	}
+	if _, err := file.WriteString(contents); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	return file.Close()
 }
 
-func writeDotEnv(dir string, vars []envVar) error {
-	var buf strings.Builder
-	for _, v := range vars {
-		fmt.Fprintf(&buf, "%s=%s\n", v.Key, v.Value)
-	}
-	return os.WriteFile(filepath.Join(dir, ".env"), []byte(buf.String()), 0644)
+func serviceDir(service cfg.Service, config cfg.Config) string {
+	return filepath.Join(config.Path, config.Projects[service.Project].Path, service.Path)
 }
 
-func serviceDir(service cfg.Service, config cfg.Config) (string, error) {
-	baseDir := config.KrunConfig.Path
-	if service.Project != "" && config.ProjectPaths != nil {
-		if rel, ok := config.ProjectPaths[service.Project]; ok && rel != "" {
-			baseDir = filepath.Join(baseDir, filepath.FromSlash(rel))
-		}
-	}
-	if strings.TrimSpace(baseDir) == "" {
-		return "", fmt.Errorf("project path not available for service %s", service.Name)
-	}
-	if strings.TrimSpace(service.Path) != "" {
-		baseDir = filepath.Join(baseDir, filepath.FromSlash(service.Path))
-	}
-	return baseDir, nil
-}
-
-func findRunningPod(ctx context.Context, client *kube.Client, namespace, serviceName string) (string, error) {
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		pods, err := client.Clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
-			LabelSelector: fmt.Sprintf("app=%s", serviceName),
-		})
-		if err != nil {
-			return "", fmt.Errorf("list pods for %s/%s: %w", namespace, serviceName, err)
-		}
-
-		for _, pod := range pods.Items {
-			if pod.Status.Phase == corev1.PodRunning && pod.DeletionTimestamp == nil {
-				return pod.Name, nil
+func findRunningPod(ctx context.Context, client *kube.Client, namespace, serviceName string) (*corev1.Pod, error) {
+	var found *corev1.Pod
+	err := wait.PollUntilContextTimeout(ctx, 2*time.Second, 30*time.Second, true,
+		func(ctx context.Context) (bool, error) {
+			pods, err := client.Clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+				LabelSelector: fmt.Sprintf("app=%s", serviceName),
+			})
+			if err != nil {
+				return false, fmt.Errorf("list pods for %s/%s: %w", namespace, serviceName, err)
 			}
-		}
-
-		if time.Now().After(deadline) {
-			return "", fmt.Errorf("no running pod found for %s/%s", namespace, serviceName)
-		}
-		time.Sleep(2 * time.Second)
+			for idx := range pods.Items {
+				pod := &pods.Items[idx]
+				if pod.Status.Phase == corev1.PodRunning && pod.DeletionTimestamp == nil {
+					found = pod
+					return true, nil
+				}
+			}
+			return false, nil
+		})
+	if wait.Interrupted(err) {
+		return nil, fmt.Errorf("no running pod found for %s/%s", namespace, serviceName)
 	}
+	if err != nil {
+		return nil, err
+	}
+	return found, nil
+}
+
+// Prefer the CLI override, then the configured container. Without either,
+// select only a sole container besides the injected agent.
+func selectContainer(pod *corev1.Pod, service cfg.Service, override string) (string, error) {
+	if name := strings.TrimSpace(override); name != "" {
+		return name, nil
+	}
+	if name := strings.TrimSpace(service.Container); name != "" {
+		return name, nil
+	}
+
+	var names []string
+	for _, container := range pod.Spec.Containers {
+		if container.Name == contracts.AgentContainerName {
+			continue
+		}
+		names = append(names, container.Name)
+	}
+	if len(names) == 1 {
+		return names[0], nil
+	}
+	return "", fmt.Errorf("cannot pick a container in pod %s (candidates: %s); set container in krun.json or pass --container", pod.Name, strings.Join(names, ", "))
 }
 
 func execEnv(ctx context.Context, client *kube.Client, namespace, podName, containerName string) (string, error) {
-	req := client.Clientset.CoreV1().RESTClient().Post().
-		Resource("pods").
-		Name(podName).
-		Namespace(namespace).
-		SubResource("exec").
-		VersionedParams(&corev1.PodExecOptions{
-			Container: containerName,
-			Command:   []string{"env"},
-			Stdout:    true,
-			Stderr:    true,
-		}, scheme.ParameterCodec)
-
-	executor, err := remotecommand.NewSPDYExecutor(client.RestConfig, "POST", req.URL())
+	stdout, stderr, err := kube.ExecCapture(ctx, client, namespace, podName, containerName, []string{"env"}, nil)
 	if err != nil {
-		return "", fmt.Errorf("create exec stream: %w", err)
+		return "", fmt.Errorf("exec env: %w (stderr: %s)", err, stderr)
 	}
-
-	var stdout, stderr bytes.Buffer
-	err = executor.StreamWithContext(ctx, remotecommand.StreamOptions{
-		Stdout: &stdout,
-		Stderr: &stderr,
-	})
-	if err != nil {
-		return "", fmt.Errorf("exec env: %w (stderr: %s)", err, stderr.String())
-	}
-
-	return stdout.String(), nil
+	return stdout, nil
 }

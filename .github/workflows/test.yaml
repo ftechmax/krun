@@ -1,20 +1,61 @@
-name: Smoke Tests
+name: Tests
 
 on:
   push:
     branches:
       - develop
+      - main
     paths:
       - 'cmd/**'
       - 'deploy/**'
       - 'internal/**'
       - 'test/**'
-      - 'krun-config.json'
       - '**/*.mod'
       - '**/*.sum'
   workflow_dispatch:
 
 jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./... -race
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      # Built from source with the Go from go.mod: a golangci-lint built with an
+      # older Go refuses to load this module.
+      - name: Install golangci-lint
+        run: |
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Lint (Linux)
+        run: golangci-lint run ./...
+
+      - name: Lint (Windows)
+        run: GOOS=windows golangci-lint run ./...
+
   smoke-tests:
     runs-on: ubuntu-latest
     steps:
@@ -176,78 +217,9 @@ jobs:
           echo "$output"
           echo "$output" | grep -q "Traffic manager: healthy"
 
-      - name: Start krun-helper daemon
-        run: |
-          sudo -n "$GITHUB_WORKSPACE/bin/krun-helper" --kubeconfig "$HOME/.kube/config" &
-          for i in $(seq 1 20); do
-            output=$(krun debug helper status 2>/dev/null || true)
-            if echo "$output" | grep -q "helper is running"; then
-              echo "krun-helper daemon is ready"
-              break
-            fi
-            sleep 0.5
-          done
-          output=$(krun debug helper status)
-          echo "$output"
-          echo "$output" | grep -q "helper is running" || { echo "krun-helper daemon failed to start"; exit 1; }
-
-      - name: Test krun debug enable
-        run: |
-          output=$(krun debug enable smoke-app)
-          echo "$output"
-          echo "$output" | grep -q "Session created"
-
-          ready=0
-          for i in $(seq 1 30); do
-            names=$(kubectl get deployment smoke-app -o jsonpath='{.spec.template.spec.containers[*].name}' 2>/dev/null || true)
-            count=$(echo "$names" | wc -w)
-            available=$(kubectl get deployment smoke-app -o jsonpath='{.status.availableReplicas}' 2>/dev/null || true)
-            echo "[poll $i/30] containers='$names' count=$count available='$available'"
-
-            if [ "$count" = "2" ] && [ "$available" = "1" ]; then
-              ready=1
-              break
-            fi
-            sleep 2
-          done
-
-          if [ "$ready" != "1" ]; then
-            echo "[debug] smoke-app did not become ready with sidecar"
-            kubectl get deployment smoke-app -o yaml || true
-            kubectl describe deployment smoke-app || true
-            kubectl get pods -l app=smoke-app -o wide || true
-            kubectl describe pods -l app=smoke-app || true
-            kubectl get events --sort-by=.lastTimestamp --field-selector involvedObject.name=smoke-app || true
-            kubectl logs -l app=smoke-app --all-containers=true --tail=200 || true
-            exit 1
-          fi
-
-          echo "[debug] Loop passed: containers='$names' available='$available'"
-          echo "[debug] Checking for krun-traffic-agent in container names..."
-          echo "$names" | tr ' ' '\n'
-          echo "$names" | tr ' ' '\n' | grep -q '^krun-traffic-agent$'
-
-      - name: Test krun debug list
-        run: |
-          output=$(krun debug list)
-          echo "$output"
-          echo "$output" | grep -q "Active debug sessions"
-          echo "$output" | grep -q "smoke-app"
-
-      - name: Test krun debug disable
-        run: |
-          output=$(krun debug disable smoke-app)
-          echo "$output"
-          echo "$output" | grep -q "Session removed"
-          
-          for i in $(seq 1 30); do
-            count=$(kubectl get deployment smoke-app -o jsonpath='{.spec.template.spec.containers[*].name}' 2>/dev/null | wc -w)
-            if [ "$count" = "1" ]; then
-              break
-            fi
-            sleep 2
-          done
-          test "$(kubectl get deployment smoke-app -o jsonpath='{.spec.template.spec.containers[*].name}' 2>/dev/null | wc -w)" = "1" || true
+      - name: Test debug traffic, terminal closure, and cleanup
+        timeout-minutes: 10
+        run: python3 test/smoke/debug.py "$GITHUB_WORKSPACE/bin/krun" "$GITHUB_WORKSPACE/apps/smoke-app"
 
       - name: Test krun debug runtime uninstall
         env:
